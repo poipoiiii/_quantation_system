@@ -15,7 +15,8 @@ __pycache__/
 # 数据：raw 只读原始 zip、processed 可重建 Parquet，均不入库
 data/raw/
 data/processed/
-data/meta/checksums/
+# 审计记录含本机绝对路径，属可再生产物
+data/meta/*.json
 
 # 实验图表等二进制产物
 experiments/**/*.png

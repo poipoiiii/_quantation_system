@@ -36,7 +36,7 @@ FREQ_MS: dict[str, int] = {
 # Binance 归档 klines CSV 的列顺序（新档带表头，按名取）
 RAW_KLINES_COLUMNS: tuple[str, ...] = (
     "open_time", "open", "high", "low", "close", "volume",
-    "close_time", "quote_volume", "trade_count",
+    "close_time", "quote_volume", "count",
     "taker_buy_volume", "taker_buy_quote_volume",
 )
 
