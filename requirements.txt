@@ -11,8 +11,10 @@ duckdb>=1.0
 scikit-learn>=1.5
 lightgbm>=4.3
 
-# --- 数据采集（CCXT 统一 schema）---
+# --- 数据采集（CCXT 统一 schema；币安官方 REST 走 src/api_client.py）---
 ccxt>=4.4
+requests>=2.31
+python-dotenv>=1.0
 
 # --- 配置 ---
 PyYAML>=6.0

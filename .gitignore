@@ -1,6 +1,11 @@
 # 虚拟环境
 .venv/
 
+# 密钥文件（agents.md §4：密钥一律走环境变量，禁止进仓库）
+.env
+.env.*
+!.env.example
+
 # 中间产物与缓存（agents.md §2：一律进 .cache，用完即删）
 .cache/
 __pycache__/
