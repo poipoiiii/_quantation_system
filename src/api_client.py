@@ -43,6 +43,7 @@ class BinanceConfig:
     max_patch_days: int = 5        # agents.md §5.3：REST 只补洞
     max_retries: int = 5
     timeout_s: int = 15
+    proxy: str = ""                # 如 http://127.0.0.1:7890；国内网络必须走代理
 
 
 def sign_query(query: str, api_secret: str) -> str:
@@ -58,6 +59,8 @@ class BinanceFuturesClient:
         self._session = requests.Session()
         if self.cfg.api_key:
             self._session.headers["X-MBX-APIKEY"] = self.cfg.api_key
+        if self.cfg.proxy:
+            self._session.proxies = {"http": self.cfg.proxy, "https": self.cfg.proxy}
         self._used_weight_1m: int = 0
 
     @classmethod
@@ -68,6 +71,7 @@ class BinanceFuturesClient:
             api_key=os.environ.get("BINANCE_API_KEY", ""),
             api_secret=os.environ.get("BINANCE_API_SECRET", ""),
             base_url=os.environ.get("BINANCE_BASE_URL", "https://fapi.binance.com"),
+            proxy=os.environ.get("BINANCE_PROXY", ""),
         ))
 
     # ---- 基础请求 -----------------------------------------------------------
@@ -190,3 +194,11 @@ class BinanceFuturesClient:
 
     def signed_get(self, path: str, params: dict[str, str | int] | None = None) -> dict | list:
         return self._request("GET", path, params=params, signed=True).json()
+
+    def signed_post(self, path: str, params: dict[str, str | int | float] | None = None) -> dict | list:
+        return self._request("POST", path, params=params, signed=True).json()
+
+    def mark_price(self, symbol: str) -> float:
+        """最新标记价格（公开端点，weight=1），用于下单前名义价值守卫。"""
+        data = self._request("GET", "/fapi/v1/premiumIndex", params={"symbol": symbol}).json()
+        return float(data["markPrice"])

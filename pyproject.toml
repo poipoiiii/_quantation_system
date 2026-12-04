@@ -1,6 +1,6 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "-q"
+addopts = "-q --basetemp=.cache/pytest-tmp"
 # pytest 自身缓存也落 .cache（agents.md §2：中间产物一律进 .cache）
 cache_dir = ".cache/pytest"
