@@ -1,0 +1,17 @@
+# 虚拟环境
+.venv/
+
+# 中间产物与缓存（agents.md §2：一律进 .cache，用完即删）
+.cache/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 数据：raw 只读原始 zip、processed 可重建 Parquet，均不入库
+data/raw/
+data/processed/
+data/meta/checksums/
+
+# 实验图表等二进制产物
+experiments/**/*.png
+experiments/**/*.html

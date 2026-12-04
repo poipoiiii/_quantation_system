@@ -1,0 +1,47 @@
+# config/config.yaml — 非敏感参数模板
+# 红线：密钥一律走环境变量（agents.md §4），禁止写进本文件或仓库任何位置。
+
+project:
+  name: quanty
+  # 存储一律 UTC；仅展示层转北京时间
+  timezone_display: Asia/Shanghai
+
+paths:
+  raw: data/raw              # 归档站原始 zip，只读
+  processed: data/processed  # 清洗后 Parquet，可由 ingest.py 重建
+  meta: data/meta            # 校验记录 / 清单 / 数据字典
+  experiments: experiments   # 每次实验的参数 + 指标 + 图表
+  cache: .cache              # 一切中间产物，用完即删（agents.md §2）
+
+archive:
+  # 训练集唯一主来源：批量历史一律走归档站月档（agents.md §5.3）
+  base_url: https://data.binance.vision/data/futures/um
+  market_type: um            # um（U 本位）| cm（币本位）
+  download_tool: aria2c      # 前置检查未通过时可用 http 直连降级
+  checksum: sha256           # 归档必校验（agents.md §5.5）
+
+rest_patch:
+  # 只补最近几天缺口，禁止 REST 翻页抓长历史（agents.md §5.3）
+  exchange: binanceusdm
+  max_patch_days: 5
+  klines_limit: 1500         # Binance 合约单次上限（2026-12 口径）
+
+universe:
+  symbols:
+    - BTCUSDT
+  freqs:
+    - 1h
+  start: "2022-01-01"
+  end: "2026-12-31"
+
+research:
+  ic_window: 720             # IC 滚动窗口（根数）
+  label_horizon: 24          # 标签前瞻根数（T+1 至 T+24）
+  factor_thresholds:         # agents.md §5.8 因子有效性门槛
+    ic_min: 0.03
+    ir_min: 0.5
+    ic_positive_ratio_min: 0.55
+    min_symbols_per_cross_section: 5
+
+# 密钥占位（仅示意来源，禁止填值）：
+#   BINANCE_API_KEY / BINANCE_SECRET  -> 环境变量

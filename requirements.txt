@@ -1,0 +1,21 @@
+# 依赖清单：只写包名与最低版本下界；精确锁定版本以 pip freeze 生成的 lock 文件为准
+# （agents.md §1：依赖管理用 requirements.txt 锁定，本文件不写死上限）
+
+# --- 数据处理（agents.md §1 技术栈基线）---
+pandas>=2.2
+numpy>=1.26
+pyarrow>=17
+duckdb>=1.0
+
+# --- 建模（基线模型优先）---
+scikit-learn>=1.5
+lightgbm>=4.3
+
+# --- 数据采集（CCXT 统一 schema）---
+ccxt>=4.4
+
+# --- 配置 ---
+PyYAML>=6.0
+
+# --- 测试（提交前必跑，agents.md §4）---
+pytest>=8.0
