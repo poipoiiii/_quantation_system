@@ -1,0 +1,23 @@
+{
+  "symbol": "BTCUSDT",
+  "freq": "1h",
+  "start": "2022-03-27 08:00:00+00:00",
+  "end": "2026-11-29 15:00:00+00:00",
+  "n_bars": 41000,
+  "bars_per_year": 8760.0,
+  "total_return": -0.9997696078609044,
+  "gross_return": 0.7414176137345447,
+  "annual_return": -0.8329639686958121,
+  "sharpe": -3.4090136516890546,
+  "max_drawdown": -0.9998125235092518,
+  "turnover": 11489.0,
+  "n_trades": 5745,
+  "cost_drag": 8.042300000000001,
+  "funding_drag": 0.5124000000000002,
+  "avg_abs_position": 0.9999756097560976,
+  "costs": {
+    "taker_fee_bps": 5.0,
+    "slippage_bps": 2.0,
+    "funding_bps_per_8h": 1.0
+  }
+}

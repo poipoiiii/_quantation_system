@@ -1,0 +1,39 @@
+[
+  {
+    "feature": "feat_oi_chg_1h",
+    "label": "label_ret_24",
+    "ic_freq": "1D",
+    "min_symbols": 5,
+    "n_symbols": 20,
+    "symbols": [
+      "1000SHIBUSDT",
+      "ALGOUSDT",
+      "ATOMUSDT",
+      "BANDUSDT",
+      "BNBUSDT",
+      "CHZUSDT",
+      "CTKUSDT",
+      "DOGEUSDT",
+      "ENJUSDT",
+      "GALAUSDT",
+      "IOSTUSDT",
+      "KNCUSDT",
+      "MANAUSDT",
+      "NKNUSDT",
+      "QTUMUSDT",
+      "SANDUSDT",
+      "SOLUSDT",
+      "TLMUSDT",
+      "VETUSDT",
+      "YFIUSDT"
+    ],
+    "alive_window": 24,
+    "n_cross_sections": 26275,
+    "n_dropped_cross_sections": 26,
+    "n_periods": 1096,
+    "ic_mean": -0.00930104395710009,
+    "ic_ir": -0.14804526992730682,
+    "ic_positive_ratio": 0.4333941605839416,
+    "passed": false
+  }
+]

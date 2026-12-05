@@ -1,0 +1,162 @@
+[
+  {
+    "feature": "feat_log_ret_1",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.011204615744650766,
+    "ic_ir": -0.35359664156197584,
+    "ic_positive_ratio": 0.3983739837398374,
+    "n_obs": 25584,
+    "passed": false
+  },
+  {
+    "feature": "feat_log_ret_24",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.07381802645927228,
+    "ic_ir": -0.5501868054233239,
+    "ic_positive_ratio": 0.29701498376432844,
+    "n_obs": 25561,
+    "passed": false
+  },
+  {
+    "feature": "feat_zscore_20",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.0570997874217243,
+    "ic_ir": -0.5748307363793009,
+    "ic_positive_ratio": 0.2896816083861378,
+    "n_obs": 25566,
+    "passed": false
+  },
+  {
+    "feature": "feat_vol_20",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": 0.037661032643893436,
+    "ic_ir": 0.26094229061232177,
+    "ic_positive_ratio": 0.5845491883434383,
+    "n_obs": 25565,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_cnt_6h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.0003418280823416602,
+    "ic_ir": -0.004350037484730882,
+    "ic_positive_ratio": 0.48467552775605943,
+    "n_obs": 25580,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_cnt_24h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": 0.0018828631665413153,
+    "ic_ir": 0.015668115757253402,
+    "ic_positive_ratio": 0.5195994053673422,
+    "n_obs": 25562,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_headline_cnt_24h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": NaN,
+    "ic_ir": NaN,
+    "ic_positive_ratio": NaN,
+    "n_obs": 0,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_macro_cnt_24h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": 0.0018828631665413153,
+    "ic_ir": 0.015668115757253402,
+    "ic_positive_ratio": 0.5195994053673422,
+    "n_obs": 25562,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_high_impact_24h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": 0.005452243708630855,
+    "ic_ir": 0.04574676146259155,
+    "ic_positive_ratio": 0.5211642281511619,
+    "n_obs": 25562,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_minutes_since_last",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": 0.012625509215477372,
+    "ic_ir": 0.08205327572981057,
+    "ic_positive_ratio": 0.5415282392026578,
+    "n_obs": 25585,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_surprise_last",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": NaN,
+    "ic_ir": NaN,
+    "ic_positive_ratio": NaN,
+    "n_obs": 0,
+    "passed": false
+  },
+  {
+    "feature": "feat_rev_24",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": 0.07381802645927228,
+    "ic_ir": 0.5501868054233239,
+    "ic_positive_ratio": 0.7029850162356716,
+    "n_obs": 25561,
+    "passed": true
+  },
+  {
+    "feature": "feat_fund_last",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.11470615091686023,
+    "ic_ir": -1.0171115155602761,
+    "ic_positive_ratio": 0.17221027946062145,
+    "n_obs": 25585,
+    "passed": false
+  },
+  {
+    "feature": "feat_fund_cum_24h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.12017977147530567,
+    "ic_ir": -0.9287401352620436,
+    "ic_positive_ratio": 0.1807370315311791,
+    "n_obs": 25562,
+    "passed": false
+  },
+  {
+    "feature": "feat_fund_mean_24h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.11257562264268395,
+    "ic_ir": -0.8419340302102761,
+    "ic_positive_ratio": 0.20287927392222832,
+    "n_obs": 25562,
+    "passed": false
+  },
+  {
+    "feature": "feat_fund_zscore_30d",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.10287128879459616,
+    "ic_ir": -0.8062666080126073,
+    "ic_positive_ratio": 0.2337328078500764,
+    "n_obs": 24866,
+    "passed": false
+  }
+]

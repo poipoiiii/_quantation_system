@@ -129,6 +129,14 @@ def simulate(
     max_dd = float((equity / equity.cummax() - 1.0).min())
     final_equity = float(equity.iloc[-1])
 
+    # 窗口不足一天时年化没有意义，直接记 NaN：4 根 K 线的本金会被放大成
+    # 2**(8760/4)，float 直接溢出 OverflowError。
+    bars_per_day = bars_per_year / 365.0
+    if final_equity > 0 and n_bars >= bars_per_day:
+        annual_return = float(final_equity ** (bars_per_year / n_bars) - 1.0)
+    else:
+        annual_return = float("nan")
+
     result = BacktestResult(
         symbol="",
         freq="",
@@ -138,7 +146,7 @@ def simulate(
         bars_per_year=round(bars_per_year, 2),
         total_return=final_equity - 1.0,
         gross_return=float(gross.sum()),
-        annual_return=float(final_equity ** (bars_per_year / n_bars) - 1.0) if final_equity > 0 else float("nan"),
+        annual_return=annual_return,
         sharpe=sharpe,
         max_drawdown=max_dd,
         turnover=float(turnover.sum()),

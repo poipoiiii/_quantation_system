@@ -17,7 +17,10 @@ import json
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, asdict
 from pathlib import Path
 
@@ -126,6 +129,21 @@ def _parse_date(text: str):
         raise ValueError(f"日期格式必须是 YYYY-MM-DD：{text!r}") from exc
 
 
+def _with_retry(fn, attempts: int = 3, base_sleep_s: float = 1.0):
+    """外部 I/O 重试 + 指数退避（agents.md §4）。
+
+    只对网络类异常重试；校验失败、结构异常等确定性错误立即抛出，避免把脏数据当抖动重试。
+    """
+    for i in range(attempts):
+        try:
+            return fn()
+        except requests.RequestException:
+            if i == attempts - 1:
+                raise
+            time.sleep(base_sleep_s * (2 ** i))
+    raise AssertionError("unreachable")
+
+
 class ArchiveDownloader:
     """归档下载器：aria2c 可选加速，requests 兜底；强制 SHA-256 校验。"""
 
@@ -141,10 +159,20 @@ class ArchiveDownloader:
         self.meta_dir = meta_dir
         self.zip_dir = raw_dir / "archives"
         self.timeout_s = timeout_s
-        self._session = requests.Session()
-        if proxy:
-            self._session.proxies = {"http": proxy, "https": proxy}
+        self._proxy = proxy
+        self._local = threading.local()
         self._aria2 = shutil.which("aria2c") if prefer_aria2 else None
+
+    @property
+    def session(self) -> requests.Session:
+        """每线程一个 Session：requests.Session 连接池不保证线程安全，并发下必须隔离。"""
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            if self._proxy:
+                sess.proxies = {"http": self._proxy, "https": self._proxy}
+            self._local.session = sess
+        return sess
 
     @property
     def downloader_name(self) -> str:
@@ -153,13 +181,16 @@ class ArchiveDownloader:
     # ---- 网络 ---------------------------------------------------------------
 
     def fetch_checksum(self, zip_url: str) -> str:
-        resp = self._session.get(build_checksum_url(zip_url), timeout=self.timeout_s)
-        resp.raise_for_status()
-        return parse_checksum(resp.text)
+        def call() -> str:
+            resp = self.session.get(build_checksum_url(zip_url), timeout=self.timeout_s)
+            resp.raise_for_status()
+            return parse_checksum(resp.text)
+
+        return _with_retry(call)
 
     def _download_requests(self, url: str, dest: Path) -> None:
         tmp = dest.with_suffix(dest.suffix + ".part")
-        with self._session.get(url, timeout=self.timeout_s, stream=True) as resp:
+        with self.session.get(url, timeout=self.timeout_s, stream=True) as resp:
             resp.raise_for_status()
             with tmp.open("wb") as f:
                 for chunk in resp.iter_content(CHUNK_SIZE):
@@ -179,10 +210,8 @@ class ArchiveDownloader:
 
     def _download(self, url: str, dest: Path) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if self._aria2:
-            self._download_aria2(url, dest)
-        else:
-            self._download_requests(url, dest)
+        runner = self._download_aria2 if self._aria2 else self._download_requests
+        _with_retry(lambda: runner(url, dest))
 
     # ---- 主流程 -------------------------------------------------------------
 
@@ -254,6 +283,7 @@ def main() -> int:
     parser.add_argument("--meta-dir", type=Path, default=Path("data/meta"))
     parser.add_argument("--base-url", default=ARCHIVE_BASE_URL)
     parser.add_argument("--no-aria2", action="store_true", help="强制用 requests 下载")
+    parser.add_argument("--jobs", type=int, default=6, help="并发下载档数（网络受限时调小）")
     args = parser.parse_args()
 
     proxy = ""
@@ -273,21 +303,33 @@ def main() -> int:
     print(f"下载器: {downloader.downloader_name} | 落盘: {args.raw_dir.resolve()}")
 
     months = expand_months(args.start, args.end)
+    tasks = [(symbol, period) for symbol in args.symbols for period in months]
     reports: list[DownloadReport] = []
     failures: list[str] = []
-    for symbol in args.symbols:
-        for period in months:
-            archive = ArchiveFile(symbol, args.freq, period, args.market)
+    done = 0
+
+    def fetch_one(task: tuple[str, str]) -> DownloadReport:
+        symbol, period = task
+        return downloader.fetch(ArchiveFile(symbol, args.freq, period, args.market), args.base_url)
+
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        futures = {pool.submit(fetch_one, task): task for task in tasks}
+        for future in as_completed(futures):
+            symbol, period = futures[future]
             try:
-                report = downloader.fetch(archive, args.base_url)
+                report = future.result()
             except Exception as exc:  # 单档失败不中断整批，但必须记录并最终非零退出
                 print(f"[{symbol} {period}] 失败: {exc}", file=sys.stderr)
                 failures.append(f"{symbol} {period}: {exc}")
                 continue
             reports.append(report)
+            done += 1
             flag = "跳过（已校验）" if report.skipped else "下载"
-            print(f"[{symbol} {period}] {flag} {report.size_bytes} B sha256={report.sha256[:12]}…")
+            print(f"[{symbol} {period}] {flag} {report.size_bytes} B "
+                  f"sha256={report.sha256[:12]}… [{done}/{len(tasks)}]")
 
+    # 并发完成顺序不确定；按符号+月份排序，保证同输入重复运行清单逐位一致（幂等）
+    reports.sort(key=lambda r: (r.symbol, r.period))
     manifest = write_manifest(reports, args.meta_dir)
     print(f"清单: {manifest} | 成功 {len(reports)} / 失败 {len(failures)}")
     if failures:

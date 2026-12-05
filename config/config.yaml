@@ -27,21 +27,288 @@ rest_patch:
   klines_limit: 1500         # Binance 合约单次上限（2026-12 口径）
 
 universe:
-  symbols:
+  # 选池规则（非收益规则，必须在看因子结果前冻结）：
+  # data.binance.vision um 永续中，2022-01 与 2026-11 两个 1h 月档都存在 ⇒ 入池，不做上限截断。
+  # 已知偏差：只覆盖「至今仍在交易」的标的，存在幸存者偏差；退市标的（如 LUNAUSDT、
+  # MATICUSDT）不在池内，因为它们缺少 2026-11 档。此偏差必须在解读截面结果时披露。
+  symbols:  # 共 92 个
+    - 1000SHIBUSDT
+    - 1000XECUSDT
+    - AAVEUSDT
+    - ADAUSDT
+    - ALGOUSDT
+    - ALPHAUSDT
+    - ANKRUSDT
+    - ARPAUSDT
+    - ATAUSDT
+    - ATOMUSDT
+    - AVAXUSDT
+    - AXSUSDT
+    - BALUSDT
+    - BANDUSDT
+    - BATUSDT
+    - BCHUSDT
+    - BELUSDT
+    - BLZUSDT
+    - BNBUSDT
     - BTCUSDT
+    - C98USDT
+    - CELRUSDT
+    - CHRUSDT
+    - CHZUSDT
+    - COMPUSDT
+    - COTIUSDT
+    - CRVUSDT
+    - CTKUSDT
+    - CTSIUSDT
+    - CVCUSDT
+    - DASHUSDT
+    - DENTUSDT
+    - DOGEUSDT
+    - DOTUSDT
+    - DUSKUSDT
+    - DYDXUSDT
+    - ENJUSDT
+    - ENSUSDT
+    - ETHUSDT
+    - ETHUSDT
+    - FILUSDT
+    - GALAUSDT
+    - GRTUSDT
+    - HBARUSDT
+    - HOTUSDT
+    - ICPUSDT
+    - IOSTUSDT
+    - IOTAUSDT
+    - IOTXUSDT
+    - KAVAUSDT
+    - KNCUSDT
+    - KSMUSDT
+    - LINKUSDT
+    - LRCUSDT
+    - LTCUSDT
+    - MANAUSDT
+    - MASKUSDT
+    - MKRUSDT
+    - NEOUSDT
+    - NKNUSDT
+    - OCEANUSDT
+    - OMGUSDT
+    - ONEUSDT
+    - PEOPLEUSDT
+    - QTUMUSDT
+    - RENUSDT
+    - RLCUSDT
+    - RUNEUSDT
+    - RVNUSDT
+    - SANDUSDT
+    - SFPUSDT
+    - SKLUSDT
+    - SNXUSDT
+    - SOLUSDT
+    - STMXUSDT
+    - STORJUSDT
+    - SUSHIUSDT
+    - THETAUSDT
+    - TLMUSDT
+    - TRBUSDT
+    - TRXUSDT
+    - UNIUSDT
+    - VETUSDT
+    - WAVESUSDT
+    - XLMUSDT
+    - XRPUSDT
+    - XTZUSDT
+    - YFIUSDT
+    - ZECUSDT
+    - ZENUSDT
+    - ZILUSDT
+    - ZRXUSDT
+  # 实际可交易的标的（模拟盘建仓/再平衡只碰这些；其余只参与截面排序，不下单）。
+  # 这些不在 92 个归档池里（上市晚于 2022-01 或非加密），数据由 REST 增量落到
+  # data/processed/1h/，只有 feat_lowvol_20 与 high/low/close 四列。
+  tradable:
+    - TQQQUSDT     # 三倍做多纳斯达克100 ETF（币安 UM 合约），数据由 REST 落到 processed/1h
+    - XAUUSDT
+    # BTCUSDT 已移出：交易所最小名义 50 USDT，一手（0.002）就是 88.56 名义 / 8.86 保证金，
+    # 单笔 1R 风险 ≈ 5 USDT = 10 USDT 账户的 50%，远超组合 35% 的风控预算。
   freqs:
     - 1h
   start: "2022-01-01"
   end: "2026-12-31"
 
 research:
-  ic_window: 720             # IC 滚动窗口（根数）
+  ic_window: 720             # IC 滚动窗口（根数），仅时序模式
   label_horizon: 24          # 标签前瞻根数（T+1 至 T+24）
+  ic_freq: "1D"              # 截面模式：逐截面 IC 的聚合频率
   factor_thresholds:         # agents.md §5.8 因子有效性门槛
     ic_min: 0.03
     ir_min: 0.5
     ic_positive_ratio_min: 0.55
     min_symbols_per_cross_section: 5
 
+# 信号与保护价（src/web/app.py）：止损/止盈都以 1h ATR 的倍数定义，不用固定百分比。
+# 1R = sl_atr_mult × ATR；止盈必须比复核轨的 +3R 更远（tp/sl ≥ 4.5），
+# 否则 +2R 减半/+3R 清仓会在止盈整笔兑现之前永远走不到。
+signal:
+  sl_atr_mult: 1.5           # 1R = 1.5×ATR
+  tp_atr_mult: 5.0           # 止盈 = 5×ATR ≈ 3.3R，把阶梯让给复核轨
+  tp_widen_min_r: 0.05       # 外移止盈的最小幅度（R 的倍数）；小于它按噪声忽略，不刷动作/消息
+  # 排名缓冲带（防来回翻仓）：进前 40% 才建多、掉出后 60% 才建空；
+  # 40%~60% 之间不产生新判断——已有仓位维持原方向，空仓标的不进场。
+  rank_enter_pct: 0.40
+  rank_exit_pct: 0.60
+
+# 仓位驱动（src/web/app.py 驱动层）。驱动只决定「何时算」，算什么是唯一的幂等对齐。
+# 传感器注册在 app.py 的 DRIVERS；后续加轨（K 线收盘 / 资金费结算 / 净值回撤）
+# 只需注册一个新函数，主循环不用改。
+drive:
+  tick_s: 60                 # 定时轨间隔：价格不动也按最新截面对齐一次
+  active_tick_s: 30          # 活跃时段的对齐节拍（半分钟），只在量能达标时启用
+  active_volume_ratio: 1.2   # 活跃判定：白名单最近 1h 量 ÷ 前 20 根均量 ≥ 1.2
+  poll_s: 5                  # 采样/止损节拍（3-5 秒）：60 秒一轮在暴跌里会跌穿止损很深
+  price_move: 0.01           # 价格异动阈值：已持仓标的相对上次采样跳 1% 触发
+  price_cooldown_s: 300      # 单标的异动冷却，避免同一波行情反复触发
+  max_per_hour: 12           # 价格异动轨每小时上限（定时轨与风控轨不占这个预算）
+  reopen_cooldown_s: 0       # 已改由「本帧死亡锁/止盈锁」接管：止损封杀到下一帧、止盈锁到下一帧
+  restore_tolerance: 0.02    # 首触减半后回补到建仓规模(base_qty)的触发容差
+
+# 保护价风控闸（src/web/guard.py）。永远在线，不受 drive 开关影响。
+# immediate=true：标记价触及止损即整笔市价清仓（不确认、不减半、不补仓）。
+# immediate=false 才走下面的三级确认制（防天地针）。
+guard:
+  immediate: true
+  confirm_ticks: 3           # 连续越线多少拍才开始要 K 线确认（仅 confirm 模式）
+  confirm_bar: 1m            # 确认用哪个周期的**已收盘** K 线（红线 5.2：未完结蜡烛必须丢弃）
+  first_reduce: 0.5          # 确认越线后首次平掉的比例；剩余仓位保留原止损
+  max_reduce_times: 2        # 累计减仓次数，用尽后确认越线即清余仓
+  step_cooldown_s: 60        # 两次风控动作之间的最小间隔
+
+# 持仓复核轨（src/web/exit_rules.py）：每 60 秒重判「继续持有 / 移动止损 / 部分止盈 / 清仓」。
+# 只管持仓层怎么落袋，不改截面排名——排名仍按每小时已收盘的 1h bar 更新（红线 5.2）。
+# R = |建仓价 - 建仓时止损价|，是这笔仓位愿意承担的一个风险单位。
+exit:
+  enabled: true
+  eval_s: 60                 # 单标的复核间隔（秒）
+  action_cooldown_s: 300     # 同标的两次动作的最小间隔，避免阈值附近反复下单
+  ladder_r: [1.0, 2.0, 3.0]  # 阶梯：+1R 止损移到保本 → +2R 平 trim_fraction → +3R 清余仓
+  trim_fraction: 0.5         # +2R 时平掉当前仓位的比例
+  giveback_r: 0.5            # 到达 +1R 之后，从峰值回吐这么多个 R 就提前执行下一档（兜底）
+  time_stop_days: 3          # 建仓 N 天既没走到 +1R 也没止损 → 时间止损；0 = 关闭
+
+# 组合层风险预算（src/web/app.py 驱动层）。取代「每笔固定 1000 保证金」的老口径：
+# 单笔 1R 固定占权益比例，名义由风险反推 —— 宽止损的标的名义更小、低波标的受保证金
+# 上限截断，组合同时持有的初始 R 之和不得越过总预算。回撤降档是组合层熔断，
+# 与单标的的 guard/exit 互不替代。
+portfolio:
+  enabled: true
+  sizing: margin              # margin：先按保证金占用目标分配，杠杆仍由 ATR 决定（模型自己定杠杆）
+  margin_target_pct: 0.95     # 目标保证金 = 95% × 权益（留 5% 给手续费与滑点，否则最后一笔会因保证金不足被拒）
+  risk_per_trade_pct: 0.008  # 仅在 sizing=risk 时生效；margin 模式下留作对照
+  total_risk_pct: 0.35        # 安全阀：Σ(名义×止损宽度) ≤ 35% × 权益，超过就跳过新开仓
+  margin_cap_pct: 0.30        # 单笔保证金 ≤ 30% × 权益
+  derisk_dd_pct: 0.05          # 权益从峰值回撤 5% → 单笔预算减半
+  halt_dd_pct: 0.10            # 回撤 10% → 只平不开
+  peak_tolerance: 0.01         # 峰值抬升超过 1% 才落盘，避免每拍写 state.json
+
+# 入场消息面裁判（src/web/news_gate.py）：逐标的独立判断，只减半/拦截，不催单
+# 资讯先压缩留档到 data/meta/news_snapshot.json，再逐条按标的问 DeepSeek
+news_gate:
+  enabled: true
+  chat_id: "oc_c5fe138b6821bc46fb32575cc2288535"   # 「币圈赛博蝈蝈」群（外部群，poi 在群内）
+  sender: "田所浩二"          # 只读这个机器人的播报；留空则读全群
+  limit: 40
+  lookback_min: 120           # 只看最近 2 小时的播报：4 小时前的旧闻不该给 1h 截面定价
+  refresh_s: 300              # 5 分钟内复用同一批新闻与同一标的的判断
+  model: deepseek-chat
+  cli_path: 'C:\Users\USER\.trae-cn\plugins\trae-remote-official\lark\1.0.10\bin\lark-cli.exe'
+                              # 与 notify.cli_path 同一个二进制：服务进程的 PATH 上没有它
+  prompt_items: 20            # 压缩后进 prompt 的条数上限
+  item_chars: 150             # 单条截断字数
+  block_below: -0.3           # 该标的得分 ≤ 此值 = 消息面偏空
+  block_above: 0.3            # 该标的得分 ≥ 此值 = 消息面偏多
+  opposed_action: half        # 逆着消息面时：half = 半仓开（保分散度），block = 不开
+  fail_open: true             # 取不到播报 / 模型报错 → 放行（宁可漏判，不可冻住）
+
+# 仓位操作推送（src/web/notify.py，走 lark-cli，项目内零密钥）
+notify:
+  enabled: true
+  chat_id: "oc_c7c4d18cedc62acf46e5e5a3ae779b50"   # 仓位异动（自建应用「仓位推送」建的群，bot 即群主）；用 `lark-cli im +chat-search --query 群名` 可复查
+                             # 留空 = 只落盘 data/paper/notify.jsonl，不推送。
+  identity: bot              # lark-cli --as：bot | user
+  min_interval_s: 60         # 合并窗口：同一标的连续动作不会逐条刷屏
+  heartbeat_s: 3600          # 定时摘要：每小时一条（模拟盘 + 实盘），发「仓位异动」；0 = 关闭
+  every_tick: false           # 逐拍体检：每次对齐判断都推一条（60 秒一条）；false 只推有动作的拍
+  public_url: "http://poipoiii.cn:18600"   # frp 暴露的看板地址，卡片底部附「打开完整看板」按钮；留空则不附
+  detail_chat_id: "oc_582eaebcf39081906727ff2cce1b4520"   # 「仓位详情」群：只发按需卡片，不接定时
+  detail_interval_s: 30      # python -m src.web.card --every 省略时的默认重绘间隔（秒）
+  bot_listen: true           # 常驻监听：群里 @砂糖子 或发「仓位/持仓/详情/卡片」就回一张
+  detail_keywords: ["仓位", "持仓", "详情", "卡片"]   # bot_listen 的触发词，@机器人 无条件触发
+  detail_refresh_s: 600      # 回卡后自动原地重绘多久（秒）；0 = 只发一张不再刷新
+  cli_path: 'C:\Users\USER\.trae-cn\plugins\trae-remote-official\lark\1.0.10\bin\lark-cli.exe'
+                             # lark-cli 不在终端 PATH 上，写绝对路径；插件升级后版本号会变，需同步改
+
+# 实盘额度（src/web/trading.py 的 LiveBroker）：保证金口径，可自行修改
+# 名义 = 保证金 × 交易所杠杆；10 USDT 账户按 90% 投入 + 10% 缓冲设计。
+live_limits:
+  max_order_margin: 4.5     # 单笔保证金上限（USDT）；10x 下约 45 USDT 名义。
+                            # 不能低于 4.47：BTCUSDT 一个最小步长（0.001）就是 44.68 名义 ÷ 10
+  max_daily_margin: 10.0    # 同时占用保证金上限（USDT）：按持仓实时占用算，平仓即释放，
+                            # 当天可以反复周转；「当天累计开出多少」只进复盘，不再卡下单
+  max_orders_per_minute: 3
+  max_leverage: 10          # 杠杆硬顶；模型按 1/(2×止损距离) 反推后取小
+  margin_target_pct: 0.90   # 目标保证金 = 90% × 钱包余额，留 10% 给手续费与滑点
+  max_positions: 2          # 同时持有的标的数上限（白名单只剩 2 个，90% 保证金对半分配）
+  auto_open: true           # 模型自动开仓；仍需 .env 里 LIVE_TRADING_ENABLED=1
+  auto_interval_s: 300      # 自动开仓检查间隔（秒）
+  reopen_cooldown_s: 900    # 同一标的平仓后多少秒内不允许重开；0 = 不冷却
+                            # 拦的是「止损离场 → 同一小时立刻反手重开」的连续 1R 亏损
+  # 保本止损（app._breakeven_tick，挂在 5 分钟巡检拍上）
+  breakeven_enabled: true
+  breakeven_trigger_r: 0.8  # 浮盈到 0.8R 就把止损抬到开仓价（含手续费缓冲）
+  breakeven_fee_buffer: 0.0011  # 保本价上浮 0.11%（双边 taker 0.1% + 一点滑点）
+
+# 实盘风险阈值告警（app._live_risk_items）：命中后推「仓位异动」群
+live_risk:
+  enabled: true
+  position_loss_pct: 10      # 单笔浮亏达到名义的 10% 告警
+  liq_distance_mult: 2.0     # 强平距离 < 2×止损距离时告警（杠杆过高/仓位过大）
+  drawdown_pct: 8            # 权益相对 24 小时峰值回撤 8% 告警
+  quota_alert_pct: [60, 90]  # 当日额度跨过 60% / 90% 各提醒一次（按 UTC 日去重）
+  cooldown_s: 3600           # 同类告警冷却（秒）
+  pnl_alert_usdt: 1.0        # 实盘合计浮盈较上次提醒变化 ≥1 USDT 补一条短消息（0=关闭）
+  pnl_cooldown_s: 900        # 浮盈变化提醒的最小间隔（秒）
+
+# 每日复盘（src/web/daily.py）：北京时间每天 hour_bj 点结算前 24 小时 → 追加一行 CSV → 推送一条消息
+daily_review:
+  enabled: true
+  hour_bj: 8                              # 北京时间整点触发，进程重启当天不会重复推
+  chat_id: "oc_dd25b573304470ab93ff6f918323cc29"   # 群「持仓复盘」
+  csv: "data/meta/daily_review.csv"        # 一行/天，同日重跑覆盖旧行
+
+news:
+  # 外部数据源（agents.md §3）：飞书群里机器人发的新闻摘要，转为 K 线事件特征
+  # 读取走 lark-cli 用户身份，本文件不放任何密钥或令牌
+  provider: feishu
+  chat_id: ""                # oc_xxx；用 `lark-cli im +chat-search --query 币圈` 查出来填这里
+  senders:                   # 只采信这些发送者（名字或 open_id）；留空 = 全群入库
+    - 田所浩二
+  overlap_hours: 36          # 增量回看窗口：补回被编辑或延迟推送的旧消息
+  max_pages: 400             # 单次同步翻页上限；触顶会告警而非静默当作抓完
+
+macro:
+  # 宏观数据发布事件源（agents.md §3）：FRED / ALFRED 版本历史
+  # 密钥走环境变量 FRED_API_KEY，本文件不放任何密钥
+  provider: fred
+  observation_start: "2015-01-01"  # 观测起点；可用时点 = 版本生效日的 23:59:59 UTC（日期级保守）
+  series:                    # 系列 id 必须在 src/macro.py DEFAULT_SERIES 中登记
+    - PAYEMS                 # 非农就业人数（千人）
+    - UNRATE                 # 失业率（%）
+    - CPIAUCSL               # CPI 指数
+    - PCEPILFE               # 核心 PCE 指数
+    - CES0500000003          # 平均时薪（美元/小时）
+
 # 密钥占位（仅示意来源，禁止填值）：
 #   BINANCE_API_KEY / BINANCE_SECRET  -> 环境变量
+#   FRED_API_KEY                      -> 环境变量（https://fred.stlouisfed.org/docs/api/api_key.html）
+#   news 源（飞书）不走本文件：lark-cli 自管应用与用户令牌，项目内零密钥

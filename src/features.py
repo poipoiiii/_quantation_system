@@ -40,8 +40,14 @@ def add_features(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     out["feat_log_ret_1"] = log_return(out["close"], periods=1)
     out["feat_log_ret_24"] = log_return(out["close"], periods=24)
+    # 预登记反转假设（data/meta/pre_registration_rev24.json）：符号固定为负，
+    # 定义 = ln(close_{T-24}/close_T)，评估时不得再调符号或窗口。
+    out["feat_rev_24"] = -out["feat_log_ret_24"]
     out["feat_zscore_20"] = rolling_zscore(out["close"], window=20)
     out["feat_vol_20"] = out["feat_log_ret_1"].rolling(20, min_periods=20).std(ddof=0)
+    # 预登记低波动假设（data/meta/pre_registration_lowvol20.json）：符号固定为负，
+    # 截面方向 = 波动越低、前向收益越高；评估时不得再调符号、窗口或聚合频率。
+    out["feat_lowvol_20"] = -out["feat_vol_20"]
     return out
 
 

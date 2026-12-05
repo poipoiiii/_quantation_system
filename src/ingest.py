@@ -40,6 +40,26 @@ RAW_KLINES_COLUMNS: tuple[str, ...] = (
     "taker_buy_volume", "taker_buy_quote_volume",
 )
 
+# 归档 CSV 的实际列数可能多一列 `ignore`，按位置命名时以此为准
+CSV_COLUMNS: tuple[str, ...] = RAW_KLINES_COLUMNS + ("ignore",)
+
+
+def read_klines_csv(path: Path) -> pd.DataFrame:
+    """读归档 K 线 CSV，兼容带表头与不带表头两种格式。
+
+    同一标的不同月档会混用两种格式（实测 SOLUSDT/XRPUSDT 的 2022-03 档无表头）。
+    若直接 pandas.read_csv，无表头档会把首行数据当表头，concat 后 open_time 变 NaN。
+    """
+    df = pd.read_csv(path, header=None)
+    if df.empty:
+        raise ValueError(f"{path.name} 为空档，归档结构异常")
+    if str(df.iloc[0, 0]).strip().lower() == "open_time":
+        df = df.iloc[1:].reset_index(drop=True)
+    width = min(df.shape[1], len(CSV_COLUMNS))
+    df = df.iloc[:, :width].copy()
+    df.columns = list(CSV_COLUMNS[:width])
+    return df
+
 
 @dataclass(frozen=True)
 class IngestReport:
@@ -152,7 +172,7 @@ def ingest_symbol(
     if not raw_files:
         raise FileNotFoundError(f"{raw_dir} 下未找到 {symbol} {freq} 的原始 CSV，先运行 src/download.py")
 
-    frames = [pd.read_csv(p) for p in raw_files]
+    frames = [read_klines_csv(p) for p in raw_files]
     raw = pd.concat(frames, ignore_index=True)
     df, report = clean_ohlcv(raw, freq, now_ms, symbol=symbol)
 

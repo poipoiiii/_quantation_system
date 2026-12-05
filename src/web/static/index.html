@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Quanty 看板</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script>
+    // 在首屏绘制前定好主题，避免亮色闪一下再切暗色
+    (function () {
+      try {
+        var saved = localStorage.getItem("quanty-theme");
+        var dark = saved ? saved === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+      } catch (e) {
+        document.documentElement.dataset.theme = "light";
+      }
+    })();
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wordmark">Quanty<span class="wordmark-sub">永续合约研究底账</span></div>
+    <div class="topbar-meta">
+      <span class="tz-note">北京时间 · 底层 UTC</span>
+      <time id="clock" class="mono"></time>
+      <span id="venue-badge" class="badge" data-state="off">实盘未读</span>
+      <span id="account-badge" class="badge" data-state="off">账户未连接</span>
+      <span id="ws-badge" class="badge" data-state="locked">实时连接中</span>
+      <button id="theme-toggle" class="btn" type="button" aria-pressed="false" title="切换到暗色">暗色</button>
+      <button id="refresh" class="btn" type="button">刷新</button>
+    </div>
+  </header>
+
+  <div class="shell">
+    <nav class="rail" aria-label="主导航">
+      <div class="rail-group">
+        <span class="rail-group-label">交易</span>
+        <a class="rail-item" href="#board" data-nav>大屏看板<svg class="tick" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.6l3.2 3L13 5.2"/></svg></a>
+        <a class="rail-item" href="#account" data-nav>账户收益率<svg class="tick" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.6l3.2 3L13 5.2"/></svg></a>
+        <a class="rail-item" href="#market" data-nav>K 线购买<svg class="tick" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.6l3.2 3L13 5.2"/></svg></a>
+        <a class="rail-item" href="#paper" data-nav>模拟盘<span class="rail-mark">演练</span><svg class="tick" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.6l3.2 3L13 5.2"/></svg></a>
+        <a class="rail-item rail-item-live" href="#live" data-nav>实盘<span class="rail-mark rail-mark-danger">真钱</span><svg class="tick" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.6l3.2 3L13 5.2"/></svg></a>
+      </div>
+      <div class="rail-group">
+        <span class="rail-group-label">研究</span>
+        <a class="rail-item" href="#train" data-nav>模型训练计划<svg class="tick" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.6l3.2 3L13 5.2"/></svg></a>
+        <a class="rail-item" href="#research" data-nav>研究底账<svg class="tick" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.6l3.2 3L13 5.2"/></svg></a>
+      </div>
+      <div class="rail-foot mono">
+        <div>UTC 存储 · 北京展示</div>
+        <div id="rail-state">通道待读</div>
+      </div>
+    </nav>
+
+    <main id="view" class="main" aria-live="polite"></main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

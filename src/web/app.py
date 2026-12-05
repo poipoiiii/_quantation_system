@@ -1,0 +1,4238 @@
+"""src/web/app.py — 本地看板服务（FastAPI）。
+
+红线对应（agents.md §5）：
+- 5.10 不编造数据：任一来源缺失时返回空状态与原因，禁止伪造数值；
+      收益率只在本地已有连续权益快照时才计算，缺快照的日子标缺口；
+- 5.11 可追溯：overview 每个数字携带来源代号，前端以核销标记展示；
+- 5.4  weight 整 IP 共享：账户读取统一走 src/api_client.py 的预算守卫与退避。
+
+启动（仓库根目录）：uvicorn src.web.app:app --port 8600
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import secrets
+import sys
+import threading
+import time
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs
+
+import yaml
+import pandas as pd
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:  # 允许 `uvicorn src.web.app:app` 与直接运行两种方式
+    sys.path.insert(0, str(ROOT))
+
+from src.api_client import BinanceFuturesClient  # noqa: E402
+from src.web import bars, bot, exit_rules  # noqa: E402
+from src.web.guard import ACTION_CLOSE, ACTION_REDUCE, ACTION_WATCH, KIND_SL, ProtectiveGuard  # noqa: E402
+from src.web.notify import (  # noqa: E402
+    FeishuNotifier,
+    build_detail_card,
+    build_driver_message,
+    build_gate_message,
+    build_live_card,
+    build_live_watch_message,
+)
+from src.web import news_gate  # noqa: E402
+from src.web import daily  # noqa: E402
+from src.web.optimize import OptimizationManager  # noqa: E402
+from src.web.trading import (  # noqa: E402
+    LIVE_MAX_DAILY_MARGIN,
+    LIVE_MAX_ORDERS_PER_MINUTE,
+    LIVE_MAX_ORDER_MARGIN,
+    MAX_LEVERAGE,
+    MIN_ORDER_NOTIONAL,
+    SYMBOL_RE,
+    LiveBroker,
+    PaperLedger,
+    TradeRejected,
+    algo_registry,
+    expected_positions,
+    cancel_algo_order,
+    ceil_qty,
+    exchange_error,
+    floor_qty,
+    leverage_map,
+    round_price,
+    symbol_min_notional,
+    live_funding_path,
+    live_trades_path,
+    open_algo_orders,
+    place_algo_order,
+    place_protective_stop,
+    place_protective_tp,
+    positions_margin,
+    recent_funding,
+    recent_user_trades,
+    round_qty,
+)
+
+CONFIG_PATH = ROOT / "config" / "config.yaml"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+ENV_PATH = ROOT / ".env"
+EQUITY_HISTORY = ROOT / "data" / "meta" / "account_equity.jsonl"
+INCOME_CACHE = ROOT / "data" / "meta" / "account_income_days.json"
+
+# 实盘运行态（agents.md §2：data/live 与 data/paper 互不写入）
+LIVE_DIR = ROOT / "data" / "live"
+LIVE_EQUITY = ROOT / "data" / "meta" / "live_equity.jsonl"
+LIVE_WATCH_LOG = LIVE_DIR / "watch.jsonl"
+LIVE_CARD_LOG = LIVE_DIR / "card.jsonl"
+LIVE_INCOME_TTL_S = 300.0        # /fapi/v1/income 单次 30 weight：5 分钟一档 ≈ 360 weight/h
+LIVE_EQUITY_GAP_MS = 300_000     # 净值快照 5 分钟节流，避免每 2 秒推送都落一行
+LIVE_WATCH_S = 300               # 保护单巡检间隔（验收要求 5 分钟内告警）
+LIVE_CARD_S = 900                # 实盘仓位卡重绘间隔：15 分钟一次 + 持仓数变化立即
+LIVE_WATCH_ALERT_COOLDOWN_S = 1800  # 同一标的同类告警 30 分钟内不重复推
+LIVE_TRADE_LOOKBACK_MS = 86_400_000  # 成交扫描回看 24 小时，靠 trade id 去重
+LIVE_FUNDING_SCAN_S = 1800           # 资金费 8 小时结一次，30 分钟扫一遍足够
+LIVE_FUNDING_LOOKBACK_MS = 7 * 86_400_000
+
+DAY_MS = 86_400_000
+LOOKBACK_DAYS = 30
+INCOME_PAGE = 1000
+INCOME_MAX_SPAN_MS = 7 * DAY_MS  # 币安 /fapi/v1/income 单次查询窗口上限 7 天
+# 增量口径：每次只重拉最近 N 天（1 次请求，30 weight），更早的日聚合取自本地缓存。
+# 一次请求的 weight 与窗口长短无关（7 天内都是 1 次），所以留 3 天重叠窗口不额外花钱，
+# 同时覆盖跨日结算、资金费延迟入账这类迟到记录。
+INCOME_RECONCILE_DAYS = 3
+
+# 看板展示用的 K 线周期（仅单次快照，不翻页；红线 5.3）
+INTERVAL_MS: dict[str, int] = {
+    "15m": 900_000,
+    "1h": 3_600_000,
+    "4h": 14_400_000,
+    "1d": 86_400_000,
+}
+MARKET_CACHE_TTL_S = 20.0
+
+PAPER = PaperLedger(ROOT / "data" / "paper")
+OPTIMIZER = OptimizationManager(ROOT)
+_market_cache: dict[tuple[str, str, int], tuple[float, dict[str, Any]]] = {}
+_market_lock = threading.Lock()
+
+try:  # 实盘开关等运行时开关走 .env，与密钥同源（agents.md §4）
+    from dotenv import load_dotenv
+
+    load_dotenv(ENV_PATH)
+except ImportError:  # pragma: no cover
+    pass
+
+
+def new_client() -> BinanceFuturesClient:
+    return BinanceFuturesClient.from_env(str(ENV_PATH))
+
+
+def load_config() -> dict[str, Any]:
+    if not CONFIG_PATH.exists():
+        return {}
+    with CONFIG_PATH.open("r", encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}
+
+
+def day_str(ms: int) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(ms / 1000))
+
+
+# ---------------------------------------------------------------- 权益快照
+# 收益率必须有分母。项目尚未接入历史权益，因此以「本看板每次运行时记录的
+# UTC 日终权益快照」为唯一分母来源；没有快照的日子不计算收益率（红线 5.10）。
+
+
+def load_equity_history() -> dict[str, float]:
+    hist: dict[str, float] = {}
+    if not EQUITY_HISTORY.exists():
+        return hist
+    for line in EQUITY_HISTORY.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+            hist[rec["date"]] = float(rec["equity_usdt"])
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+            continue  # 损坏行跳过，不猜测补值
+    return hist
+
+
+def upsert_equity_snapshot(date: str, equity_usdt: float, source: str) -> None:
+    """同一日期只保留最后一次读数（幂等覆盖），历史行原样保留。"""
+    hist = load_equity_history()
+    hist[date] = equity_usdt
+    EQUITY_HISTORY.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        json.dumps(
+            {"date": d, "equity_usdt": round(v, 6), "source": source},
+            ensure_ascii=False,
+        )
+        for d, v in sorted(hist.items())
+    ]
+    EQUITY_HISTORY.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+# ---------------------------------------------------------------- 账户读取
+
+
+@dataclass(frozen=True)
+class IncomeDay:
+    date: str
+    realized: float
+    funding: float
+    commission: float
+    transfer: float
+    other: float
+
+    @property
+    def net(self) -> float:
+        """当日全部 income 之和（含转账，用于对账权益变化）。"""
+        return self.realized + self.funding + self.commission + self.transfer + self.other
+
+    @property
+    def trading_pnl(self) -> float:
+        """交易口径盈亏：已实现 + 资金费 + 手续费，不含转账。"""
+        return self.realized + self.funding + self.commission
+
+
+def fetch_income(client: BinanceFuturesClient, since_ms: int, until_ms: int) -> list[dict[str, Any]]:
+    """按 7 天窗口拉取 income（资金流水），超出窗口自动分段。"""
+    rows: list[dict[str, Any]] = []
+    cursor = since_ms
+    while cursor < until_ms:
+        seg_end = min(cursor + INCOME_MAX_SPAN_MS, until_ms)
+        batch = client.signed_get(
+            "/fapi/v1/income",
+            {"startTime": cursor, "endTime": seg_end, "limit": INCOME_PAGE},
+        )
+        if isinstance(batch, dict):  # 出错时币安返回 {"code":..,"msg":..}
+            raise RuntimeError(f"income 接口返回错误：{batch}")
+        rows.extend(batch)
+        cursor = seg_end + 1
+    return rows
+
+
+def aggregate_income(rows: list[dict[str, Any]]) -> dict[str, IncomeDay]:
+    buckets: dict[str, dict[str, float]] = {}
+    for r in rows:
+        d = day_str(int(r["time"]))
+        b = buckets.setdefault(d, {"realized": 0.0, "funding": 0.0, "commission": 0.0, "transfer": 0.0, "other": 0.0})
+        amount = float(r["income"])
+        typ = r.get("incomeType", "")
+        if typ == "REALIZED_PNL":
+            b["realized"] += amount
+        elif typ == "FUNDING_FEE":
+            b["funding"] += amount
+        elif typ == "COMMISSION":
+            b["commission"] += amount
+        elif typ == "TRANSFER":
+            b["transfer"] += amount
+        else:
+            b["other"] += amount
+    return {d: IncomeDay(date=d, **v) for d, v in buckets.items()}
+
+
+# ---- 增量缓存：日聚合落盘，换来的是一次请求代替五次 -------------------------
+
+_INCOME_FIELDS = ("realized", "funding", "commission", "transfer", "other")
+
+
+def load_income_cache() -> dict[str, Any]:
+    """读本地日聚合缓存；损坏或缺失时按空处理，触发一次全窗口重拉。"""
+    if not INCOME_CACHE.exists():
+        return {"days": {}, "fetched_ms": 0}
+    try:
+        data = json.loads(INCOME_CACHE.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {"days": {}, "fetched_ms": 0}
+    days = data.get("days")
+    if not isinstance(days, dict):
+        return {"days": {}, "fetched_ms": 0}
+    clean: dict[str, dict[str, float]] = {}
+    for d, v in days.items():
+        if isinstance(v, dict) and all(isinstance(v.get(k), (int, float)) for k in _INCOME_FIELDS):
+            clean[d] = {k: float(v[k]) for k in _INCOME_FIELDS}
+    return {"days": clean, "fetched_ms": int(data.get("fetched_ms") or 0)}
+
+
+def save_income_cache(days: dict[str, IncomeDay], fetched_ms: int) -> None:
+    INCOME_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "fetched_ms": fetched_ms,
+        "days": {d: {k: round(getattr(v, k), 8) for k in _INCOME_FIELDS} for d, v in sorted(days.items())},
+    }
+    INCOME_CACHE.write_text(json.dumps(payload, ensure_ascii=False, indent=0) + "\n", encoding="utf-8")
+
+
+def income_days(client: BinanceFuturesClient, now_ms: int) -> dict[str, IncomeDay]:
+    """按日返回近 LOOKBACK_DAYS 天资金流水，增量拉取。
+
+    只有两种情况回落到全窗口（5 次请求）：首次运行没有缓存，或缓存已过期
+    （距上次成功抓取超过重拉窗口，中间的空档只拉 3 天补不上）。
+    """
+    cache = load_income_cache()
+    stored = {d: IncomeDay(date=d, **v) for d, v in cache["days"].items()}
+    full = not stored or now_ms - cache["fetched_ms"] > INCOME_RECONCILE_DAYS * DAY_MS
+    span_days = LOOKBACK_DAYS if full else INCOME_RECONCILE_DAYS
+    since = now_ms - span_days * DAY_MS
+    fresh = aggregate_income(fetch_income(client, since, now_ms))
+
+    if full:
+        merged = fresh
+    else:
+        boundary = day_str(since)  # 窗口起点当天只覆盖了半天，保留缓存里更完整的那份
+        merged = dict(stored)
+        for d, v in fresh.items():
+            if d > boundary or d not in merged:
+                merged[d] = v
+
+    keep_from = day_str(now_ms - LOOKBACK_DAYS * DAY_MS)
+    merged = {d: v for d, v in merged.items() if d >= keep_from}
+    save_income_cache(merged, now_ms)
+    return merged
+
+
+def disconnected(reason: str, error: str | None = None) -> dict[str, Any]:
+    return {
+        "connected": False,
+        "error": error,
+        "reason": reason,
+        "scope": "币安 U 本位合约 · 资金流水 + 账户权益 · UTC 日聚合",
+        "ref": "A-01",
+        "equity_usdt": None,
+        "wallet_usdt": None,
+        "unrealized_usdt": None,
+        "available_usdt": None,
+        "positions": [],
+        "days": [],
+        "today": None,
+        "snapshot_days": len(load_equity_history()),
+        "clock_skew_ms": None,
+    }
+
+
+def account_snapshot() -> dict[str, Any]:
+    """读账户：权益、持仓、近 30 日资金流水、日收益率（仅在有连续快照时计算）。"""
+    try:
+        client = BinanceFuturesClient.from_env(str(ENV_PATH))
+    except Exception as exc:
+        return disconnected("读取 .env 失败", f"{type(exc).__name__}: {exc}")
+
+    if not (client.cfg.api_key and client.cfg.api_secret):
+        return disconnected("未配置密钥：在 .env 填入 BINANCE_API_KEY / BINANCE_API_SECRET")
+
+    try:
+        server_ms = client.get_server_time()
+        skew = server_ms - int(time.time() * 1000)
+        by_day = income_days(client, server_ms)
+        acct = client.signed_get("/fapi/v2/account")
+    except Exception as exc:
+        return disconnected(None, f"账户 API 请求失败：{type(exc).__name__}: {exc}")
+
+    equity = float(acct.get("totalMarginBalance") or 0.0)
+    wallet = float(acct.get("totalWalletBalance") or 0.0)
+    unrealized = float(acct.get("totalUnrealizedProfit") or 0.0)
+    available = float(acct.get("availableBalance") or 0.0)
+
+    positions = [
+        {
+            "symbol": p["symbol"],
+            "amount": float(p["positionAmt"]),
+            "entry_price": float(p["entryPrice"]),
+            "unrealized": float(p["unrealizedProfit"]),
+            "leverage": p.get("leverage"),
+        }
+        for p in acct.get("positions", [])
+        if float(p.get("positionAmt") or 0) != 0
+    ]
+
+    today = day_str(server_ms)
+    upsert_equity_snapshot(today, equity, source="binance:/fapi/v2/account")
+    hist = load_equity_history()
+
+    dates = sorted(set(by_day) | set(hist))
+    days: list[dict[str, Any]] = []
+    prev_equity: float | None = None
+    for d in dates:
+        inc = by_day.get(d)
+        eq = hist.get(d)
+        ret_pct: float | None = None
+        if eq is not None and prev_equity and prev_equity > 0:
+            cash_flow = inc.transfer if inc else 0.0
+            ret_pct = (eq - prev_equity - cash_flow) / prev_equity
+        days.append(
+            {
+                "date": d,
+                "realized": round(inc.realized, 4) if inc else 0.0,
+                "funding": round(inc.funding, 4) if inc else 0.0,
+                "commission": round(inc.commission, 4) if inc else 0.0,
+                "transfer": round(inc.transfer, 4) if inc else 0.0,
+                "pnl": round(inc.trading_pnl, 4) if inc else 0.0,
+                "equity": round(eq, 4) if eq is not None else None,
+                "return_pct": round(ret_pct, 6) if ret_pct is not None else None,
+            }
+        )
+        if eq is not None:
+            prev_equity = eq
+
+    today_row = next((x for x in days if x["date"] == today), None)
+    return {
+        "connected": True,
+        "error": None,
+        "reason": None,
+        "scope": "币安 U 本位合约 · 交易口径=已实现+资金费+手续费 · 日收益=权益变化剔除转账",
+        "ref": "A-01",
+        "equity_usdt": round(equity, 4),
+        "wallet_usdt": round(wallet, 4),
+        "unrealized_usdt": round(unrealized, 4),
+        "available_usdt": round(available, 4),
+        "positions": positions,
+        "days": days,
+        "today": today_row,
+        "snapshot_days": len(hist),
+        "clock_skew_ms": skew,
+    }
+
+
+# ---------------------------------------------------------------- 其他模块
+
+
+def scan_experiments(exp_dir: Path) -> list[dict[str, Any]]:
+    """扫描 experiments/：每次实验须含参数与指标（红线 5.11），缺件如实标注。"""
+    if not exp_dir.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    for d in sorted((p for p in exp_dir.iterdir() if p.is_dir()), reverse=True):
+        entry: dict[str, Any] = {
+            "name": d.name,
+            "mtime_ms": int(d.stat().st_mtime * 1000),
+            "params": None,
+            "metrics": None,
+            "missing": [],
+        }
+        for key in ("params", "metrics"):
+            f = d / f"{key}.json"
+            if f.exists():
+                try:
+                    entry[key] = json.loads(f.read_text(encoding="utf-8"))
+                except (json.JSONDecodeError, OSError) as exc:
+                    entry["missing"].append(f"{key}.json 解析失败：{exc}")
+            else:
+                entry["missing"].append(f"{key}.json 缺失")
+        out.append(entry)
+    return out
+
+
+def factor_status(config: dict[str, Any], experiments: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """取最新一次实验的 IC/IR 与门槛核对；无实验返回 None（前端显示空状态）。"""
+    thresholds = (config.get("research") or {}).get("factor_thresholds") or {}
+    for exp in experiments:
+        m = exp.get("metrics") or {}
+        if {"ic", "ir"} <= set(m):
+            ic, ir = float(m["ic"]), float(m["ir"])
+            ic_min = float(thresholds.get("ic_min", 0.03))
+            ir_min = float(thresholds.get("ir_min", 0.5))
+            return {
+                "experiment": exp["name"],
+                "ic": ic,
+                "ir": ir,
+                "ic_positive_ratio": m.get("ic_positive_ratio"),
+                "thresholds": {"ic_min": ic_min, "ir_min": ir_min},
+                "pass": ic > ic_min and ir > ir_min,
+                "ref": "R-01",
+            }
+    return None
+
+
+def data_coverage(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """读 data/meta/ingest_*.json 审计报告，覆盖状态含断档明细（红线 5.5）。"""
+    meta_dir = ROOT / (config.get("paths") or {}).get("meta", "data/meta")
+    out: list[dict[str, Any]] = []
+    for f in sorted(meta_dir.glob("ingest_*.json")):
+        try:
+            rep = json.loads(f.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        out.append(
+            {
+                "symbol": rep.get("symbol"),
+                "freq": rep.get("freq"),
+                "n_rows": rep.get("n_rows", 0),
+                "n_gaps": rep.get("n_gaps", 0),
+                "first_open": rep.get("first_open_ms"),
+                "last_open": rep.get("last_open_ms"),
+                "ref": f"C-{len(out) + 1:02d}",
+            }
+        )
+    return out
+
+
+def task_status(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """管道各环节状态：仅由磁盘事实推导，未实现的环节如实标注。"""
+    raw_dir = ROOT / (config.get("paths") or {}).get("raw", "data/raw")
+    n_raw = len(list(raw_dir.glob("**/*.csv"))) if raw_dir.exists() else 0
+    coverage = data_coverage(config)
+    exp_dir = ROOT / (config.get("paths") or {}).get("experiments", "experiments")
+    n_exp = len([p for p in exp_dir.iterdir() if p.is_dir()]) if exp_dir.exists() else 0
+    n_opt = len(list(exp_dir.glob("opt_*/run.json"))) if exp_dir.exists() else 0
+    return [
+        {"name": "下载（归档站）", "state": "done" if n_raw else "empty", "detail": f"data/raw {n_raw} 个 CSV", "ref": "T-01"},
+        {"name": "清洗入库", "state": "done" if coverage else "empty", "detail": f"{len(coverage)} 个标的/周期入库", "ref": "T-02"},
+        {"name": "研究/训练", "state": "done" if n_exp else "empty", "detail": f"experiments/ {n_exp} 次实验", "ref": "T-03"},
+        {"name": "递归寻优", "state": "done" if n_opt else "empty", "detail": f"{n_opt} 次寻优运行（experiments/opt_*）", "ref": "T-04"},
+    ]
+
+
+# ---------------------------------------------------------------- 行情快照
+
+
+def market_snapshot(symbol: str, interval: str, limit: int) -> dict[str, Any]:
+    """单次 REST 快照：K 线 + 标记价 + 24h 统计。带 TTL 缓存以省 weight。"""
+    symbol = symbol.strip().upper()
+    if not SYMBOL_RE.match(symbol):
+        raise ValueError(f"标的名不合法：{symbol!r}")
+    if interval not in INTERVAL_MS:
+        raise ValueError(f"周期必须是 {sorted(INTERVAL_MS)} 之一")
+    limit = max(20, min(500, int(limit)))
+
+    key = (symbol, interval, limit)
+    now = time.monotonic()
+    with _market_lock:
+        hit = _market_cache.get(key)
+        if hit and now - hit[0] < MARKET_CACHE_TTL_S:
+            payload = dict(hit[1])
+            payload["cached"] = True
+            payload["age_s"] = round(now - hit[0], 1)
+            return payload
+
+    client = new_client()
+    server_ms = client.get_server_time()
+    df = client.fetch_latest_klines(symbol, interval, limit)
+    dropped = 0
+    if not df.empty:
+        last_open = int(df.iloc[-1]["open_time"])
+        if last_open + INTERVAL_MS[interval] > server_ms:  # 红线 5.2：未闭合剔除
+            df = df.iloc[:-1]
+            dropped = 1
+    premium = client.premium_index(symbol)
+    ticker = client.ticker_24h(symbol)
+
+    candles = [
+        [
+            int(row.open_time),
+            round(float(row.open), 8),
+            round(float(row.high), 8),
+            round(float(row.low), 8),
+            round(float(row.close), 8),
+            round(float(row.volume), 6),
+        ]
+        for row in df.itertuples(index=False)
+    ]
+    payload = {
+        "symbol": symbol,
+        "interval": interval,
+        "server_time_ms": server_ms,
+        "candles": candles,
+        "dropped_unclosed": dropped,
+        "mark_price": float(premium.get("markPrice") or 0),
+        "index_price": float(premium.get("indexPrice") or 0),
+        "funding_rate": float(premium.get("lastFundingRate") or 0),
+        "next_funding_ms": int(premium.get("nextFundingTime") or 0),
+        "change_24h_pct": float(ticker.get("priceChangePercent") or 0) / 100.0,
+        "quote_volume_24h": float(ticker.get("quoteVolume") or 0),
+        "high_24h": float(ticker.get("highPrice") or 0),
+        "low_24h": float(ticker.get("lowPrice") or 0),
+        "ref": "M-01",
+        "source": "binance:/fapi/v1/klines + /fapi/v1/premiumIndex + /fapi/v1/ticker/24hr",
+        "cached": False,
+        "age_s": 0,
+    }
+    with _market_lock:
+        _market_cache[key] = (now, payload)
+    return payload
+
+
+def paper_payload() -> dict[str, Any]:
+    client = None
+    try:
+        client = new_client()
+    except Exception:
+        client = None
+    payload = PAPER.snapshot(client)
+    drive = _drive_cfg()
+    guard_cfg = _guard_cfg()
+    payload["scheduler"] = {
+        "enabled": PAPER_AUTO_ENABLED,
+        "last_ms": SCHEDULER["last_ms"],
+        "next_ms": SCHEDULER["next_ms"],
+        "last_as_of_ms": SCHEDULER["last_as_of"],
+        "last": SCHEDULER["last"],
+        "risk": risk_context(payload.get("marks")),
+        "trigger": SCHEDULER["last_trigger"],
+        "reason": SCHEDULER["last_reason"],
+        "tick_s": int(float(drive["tick_s"])),
+        "price_move": float(drive["price_move"]),
+        "price_cooldown_s": int(float(drive["price_cooldown_s"])),
+        "hour_count": SCHEDULER["hour_count"],
+        "max_per_hour": int(float(drive["max_per_hour"])),
+        "data": DATA_STATE,
+        "drivers": SCHEDULER["log"][-8:],
+        # 持仓复核轨：每 eval_s 秒重判「保本移损 / 部分止盈 / 清仓」，参数暴露给大屏。
+        "exit": {
+            "enabled": EXIT.enabled,
+            "eval_s": int(EXIT.eval_s),
+            "action_cooldown_s": int(EXIT.action_cooldown_s),
+            "ladder_r": list(EXIT.ladder_r),
+            "trim_fraction": EXIT.trim_fraction,
+            "giveback_r": EXIT.giveback_r,
+        },
+        # 风控轨独立于重对齐轨：关掉 drive 不等于关掉止损。
+        "guard": {
+            "immediate": bool(guard_cfg.get("immediate", True)),
+            "confirm_ticks": int(guard_cfg["confirm_ticks"]),
+            "confirm_bar": str(guard_cfg["confirm_bar"]),
+            "first_reduce": float(guard_cfg["first_reduce"]),
+            "max_reduce_times": int(guard_cfg["max_reduce_times"]),
+            "watching": SCHEDULER["guard"],
+        },
+        "notify": {
+            "enabled": NOTIFIER.available(),
+            "last": SCHEDULER["notify"],
+        },
+        "gate": SCHEDULER.get("gate"),
+        "gate_flip": SCHEDULER.get("gate_flip"),
+        "forecast": SCHEDULER.get("forecast"),
+        "review": SCHEDULER.get("review"),
+        "session": SCHEDULER.get("session"),
+    }
+    return payload
+
+
+_LIVE_ACCT: dict[str, Any] = {"ts": 0.0, "data": {}}
+_LIVE_INCOME: dict[str, Any] = {"ts": 0.0, "date": "", "data": {}}
+_LIVE_EQUITY: dict[str, Any] = {"last_ms": 0}
+_LIVE_CURVE_CACHE: dict[str, Any] = {"stamp": None, "rows": []}
+_LIVE_WATCH_CACHE: dict[str, Any] = {"stamp": None, "data": {}}
+_LIVE_WATCH: dict[str, Any] = {"ts_ms": 0, "signature": None, "alerted": {}}
+_LIVE_CARD: dict[str, Any] = {"last_ms": 0, "signature": None, "message_id": "", "sent": 0, "patched": 0, "errors": 0}
+_LIVE_FUNDING: dict[str, Any] = {"ts_ms": 0}
+_LIVE_RISK_SENT: dict[str, float] = {}
+_LIVE_PNL_STATE: dict[str, Any] = {"signature": None, "last": None, "ts": 0.0}
+_LIVE_AUTO: dict[str, Any] = {"ts_ms": 0}
+LIVE_AUTO_LOG = LIVE_DIR / "auto.jsonl"
+PROTECT_LOG = LIVE_DIR / "protect.jsonl"
+
+
+def _protect_state() -> dict[str, dict[str, Any]]:
+    """每个标的当前的保护单状态（保本止损一旦抬上去，就不能再被 entry 算出原价覆盖）。"""
+    out: dict[str, dict[str, Any]] = {}
+    for rec in _read_jsonl_path(PROTECT_LOG):
+        if rec.get("symbol"):
+            out[str(rec["symbol"])] = rec
+    return out
+
+
+PROTECT_ENTRY_TOL = 0.005  # 0.5%：同一笔仓位的均价漂移远小于它，平仓后重开必然超过
+
+
+def _protect_for(
+    symbol: str, entry: float, state: dict[str, dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """只认「当前这笔仓位」的保本记录。
+
+    protect.jsonl 按标的追加、平仓后不会消失。entry 对不上说明那是上一笔仓位的
+    保本价，必须忽略：否则重开时拿旧价挂新止损，同向会把止损距离悄悄放宽，
+    反向会被交易所直接拒单（止损挂在错误的一侧）。
+    """
+    rec = (state if state is not None else _protect_state()).get(symbol) or {}
+    stored = float(rec.get("entry_price") or 0)
+    if stored <= 0 or entry <= 0:
+        return {}
+    if abs(stored - entry) / entry > PROTECT_ENTRY_TOL:
+        return {}
+    return rec
+
+
+def _place_sl(
+    client: BinanceFuturesClient, symbol: str, side: str, entry: float, sl_pct: float
+) -> dict[str, Any]:
+    """挂止损：优先用保本巡检记下的 trigger，否则按 1.5×ATR 从开仓价重算。"""
+    stored = _protect_for(symbol, entry)
+    trigger = float(stored.get("stop_trigger") or 0)
+    if trigger > 0 and ((side == "BUY" and trigger < entry) or (side == "SELL" and trigger > entry)):
+        return place_algo_order(
+            client, symbol, "SL", side, trigger, log_dir=LIVE_DIR, entry_price=entry
+        )
+    return place_protective_stop(client, symbol, side, entry, float(sl_pct), log_dir=LIVE_DIR)
+
+
+def _breakeven_tick(
+    client: BinanceFuturesClient,
+    positions: list[dict[str, Any]],
+    orders: list[dict[str, Any]] | None,
+    can_place: bool,
+) -> list[dict[str, Any]]:
+    """浮盈到 N×R 后把止损抬到保本：不猜顶，只保证「回吐后不再亏」。
+
+    只做单向保护——止损只会向盈利方向移动，信号反转或价格回落一律不动它，
+    否则等于用一次主观判断把 1.5×ATR 的原始止损改坏。
+    """
+    cfg = load_config().get("live_limits") or {}
+    if not bool(cfg.get("breakeven_enabled", True)) or not can_place:
+        return []
+    trigger_r = float(cfg.get("breakeven_trigger_r") or 0.8)
+    buffer = float(cfg.get("breakeven_fee_buffer") or 0.0011)
+    state = _protect_state()
+    local = algo_registry(LIVE_DIR)
+    actions: list[dict[str, Any]] = []
+    for pos in positions:
+        symbol = str(pos.get("symbol") or "")
+        entry = float(pos.get("entry_price") or 0)
+        mark = float(pos.get("mark_price") or 0)
+        if not symbol or entry <= 0 or mark <= 0:
+            continue
+        keep = _protect_for(symbol, entry, state)
+        if keep.get("stage") == "breakeven":
+            continue
+        side = "BUY" if pos.get("side") == "LONG" else "SELL"
+        close_side = "SELL" if side == "BUY" else "BUY"
+        sl_state = _protective_state(symbol, "SL", close_side, orders, local)
+        sl_trigger = float(sl_state.get("trigger") or 0)
+        if sl_trigger <= 0:
+            sl_trigger = float(keep.get("stop_trigger") or 0)
+        if sl_trigger <= 0 or not sl_state.get("present"):
+            continue
+        r_price = abs(entry - sl_trigger)
+        if r_price <= 0:
+            continue
+        gain = (mark - entry) if side == "BUY" else (entry - mark)
+        if gain < trigger_r * r_price:
+            continue
+        target = entry * (1 + buffer) if side == "BUY" else entry * (1 - buffer)
+        if (side == "BUY" and sl_trigger >= target) or (side == "SELL" and sl_trigger <= target):
+            continue  # 现有止损已经比保本更保守
+        trigger = round_price(client, symbol, target)
+        old_ids = [
+            int(o["algo_id"]) for o in (orders or [])
+            if o.get("symbol") == symbol
+            and "STOP" in str(o.get("type") or "")
+            and "TAKE" not in str(o.get("type") or "")
+            and o.get("algo_id")
+        ]
+        try:
+            for algo_id in old_ids:
+                cancel_algo_order(client, algo_id)
+            rec = place_algo_order(
+                client, symbol, "SL", side, trigger, log_dir=LIVE_DIR, entry_price=entry
+            )
+        except Exception as exc:
+            actions.append({"symbol": symbol, "status": "ERROR", "error": _short(exchange_error(exc))})
+            try:  # 撤了挂不上 = 裸奔，立刻按原止损补回
+                pct = float(_signal_row(symbol).get("sl_pct") or 0)
+                if pct:
+                    place_protective_stop(client, symbol, side, entry, pct, log_dir=LIVE_DIR)
+            except Exception:
+                pass
+            continue
+        rec.update({
+            "ts_ms": int(time.time() * 1000), "stage": "breakeven",
+            "stop_trigger": trigger, "r_price": round(r_price, 8),
+            "gain": round(gain, 6), "cancelled": old_ids,
+        })
+        _append_log(PROTECT_LOG, rec)
+        actions.append({"symbol": symbol, "status": "OK", "trigger": trigger, "r_multiple": round(gain / r_price, 2)})
+    return actions
+_LIVE_LOCK = threading.Lock()
+_LIVE_ACCT_FETCH = threading.Lock()  # 同一时刻只允许一个线程去交易所刷账户
+_LIVE_ACCT_ERR: dict[str, Any] = {"ts": 0.0, "payload": None}
+
+
+def live_account(client: BinanceFuturesClient, ttl_s: float = 2.0) -> dict[str, Any]:
+    """实盘账户与持仓（只读）。2 秒缓存——与看板推送同拍，数据才算真的 2 秒一更。
+
+    并发保护：2 秒一拍 + 2 秒 TTL，一次请求慢了就会叠线程去重复打交易所
+    （weight 会翻倍）。抢不到锁的线程直接用手上这份旧数据，等下一拍再刷。
+    """
+    now = time.time()
+    if _LIVE_ACCT["data"] and now - float(_LIVE_ACCT["ts"]) < ttl_s:
+        return _LIVE_ACCT["data"]
+    # 2 秒一拍下，被限频/断网时不能继续每 2 秒重试：错误也缓存 30 秒
+    if _LIVE_ACCT_ERR["payload"] is not None and now - float(_LIVE_ACCT_ERR["ts"]) < 30:
+        return _LIVE_ACCT_ERR["payload"]
+    if not _LIVE_ACCT_FETCH.acquire(blocking=False):
+        return _LIVE_ACCT["data"] or {"positions": [], "error": "账户数据刷新中"}
+    try:
+        # 等锁期间别的线程可能已经刷完，进来先复查一次
+        if _LIVE_ACCT["data"] and time.time() - float(_LIVE_ACCT["ts"]) < ttl_s:
+            return _LIVE_ACCT["data"]
+        try:
+            acct = client.signed_get("/fapi/v2/account")
+            rows = client.signed_get("/fapi/v2/positionRisk")
+        except Exception as exc:
+            payload = {"positions": [], "error": f"{type(exc).__name__}: {exc}"}
+            _LIVE_ACCT_ERR.update({"ts": time.time(), "payload": payload})
+            return payload
+        _LIVE_ACCT_ERR.update({"ts": 0.0, "payload": None})
+        positions = []
+        for p in rows if isinstance(rows, list) else []:
+            amt = float(p.get("positionAmt") or 0)
+            if amt == 0:
+                continue
+            positions.append({
+                "symbol": p.get("symbol"),
+                "side": "LONG" if amt > 0 else "SHORT",
+                "qty": abs(amt),
+                "entry_price": float(p.get("entryPrice") or 0),
+                "mark_price": float(p.get("markPrice") or 0),
+                "unrealized_usdt": round(float(p.get("unRealizedProfit") or 0), 4),
+                "leverage": float(p.get("leverage") or 0),
+                "liq_price": float(p.get("liquidationPrice") or 0),
+            })
+        data = {
+            "equity_usdt": round(float(acct.get("totalMarginBalance") or 0), 4),
+            "available_usdt": round(float(acct.get("availableBalance") or 0), 4),
+            "wallet_usdt": round(float(acct.get("totalWalletBalance") or 0), 4),
+            "unrealized_usdt": round(float(acct.get("totalUnrealizedProfit") or 0), 4),
+            "positions": positions,
+        }
+        _LIVE_ACCT.update({"ts": time.time(), "data": data})
+        return data
+    finally:
+        _LIVE_ACCT_FETCH.release()
+
+
+def _live_limits() -> dict[str, Any]:
+    """实盘额度（config.yaml → live_limits）。缺失的键用 trading.py 的默认值兜底。"""
+    cfg = load_config().get("live_limits") or {}
+    return {
+        "max_order_margin": cfg.get("max_order_margin", LIVE_MAX_ORDER_MARGIN),
+        "max_daily_margin": cfg.get("max_daily_margin", LIVE_MAX_DAILY_MARGIN),
+        "max_orders_per_minute": cfg.get("max_orders_per_minute", LIVE_MAX_ORDERS_PER_MINUTE),
+        "max_leverage": cfg.get("max_leverage", MAX_LEVERAGE),
+        "margin_target_pct": cfg.get("margin_target_pct", 0.9),
+        "auto_open": bool(cfg.get("auto_open", False)),
+        "auto_interval_s": float(cfg.get("auto_interval_s") or 300),
+        "max_positions": int(cfg.get("max_positions") or 3),
+        "reopen_cooldown_s": float(cfg.get("reopen_cooldown_s") or 0),
+    }
+
+
+def _live_broker(client: BinanceFuturesClient) -> LiveBroker:
+    return LiveBroker(client, LIVE_DIR, limits=_live_limits())
+
+
+def live_payload() -> dict[str, Any]:
+    lim = _live_limits()
+    limits = {
+        "max_order_margin": float(lim["max_order_margin"]),
+        "max_daily_margin": float(lim["max_daily_margin"]),
+        "max_orders_per_minute": int(lim["max_orders_per_minute"]),
+        "max_leverage": float(lim["max_leverage"]),
+        "min_notional": MIN_ORDER_NOTIONAL,
+        "order_types": ["MARKET"],
+    }
+    try:
+        client = new_client()
+    except Exception as exc:
+        payload: dict[str, Any] = {
+            "enabled": False,
+            "base_url": "未读取到 .env",
+            "is_mainnet": None,
+            "has_keys": False,
+            "limits": limits,
+            "today": {"date_utc": day_str(int(time.time() * 1000)), "margin_usdt": 0, "open_margin_usdt": 0, "notional_usdt": 0, "orders": 0, "remaining_margin_usdt": float(lim["max_daily_margin"])},
+            "recent": [],
+            "confirm_hint": "确认串格式：标的:方向，例如 BTCUSDT:BUY",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+        return _attach_live_extras(payload, client=None)
+    acct = live_account(client)
+    # 额度按「当前占用」判，占用必须来自刚读到的持仓，不能拿累计流水顶替
+    occupied = sum(_position_margin(client, p) for p in (acct.get("positions") or []))
+    payload = _live_broker(client).state(open_margin=occupied)
+    payload["auto"] = {
+        "enabled": bool(lim["auto_open"]),
+        "interval_s": float(lim["auto_interval_s"]),
+        "max_positions": int(lim["max_positions"]),
+        "margin_target_pct": float(lim["margin_target_pct"]),
+        "reopen_cooldown_s": float(lim["reopen_cooldown_s"]),
+    }
+    # 前端按 live.account 读权益、live.positions 读持仓，两者层级不同，不要合并
+    payload["account"] = {k: v for k, v in acct.items() if k != "positions"}
+    payload["positions"] = acct.get("positions") or []
+    if acct.get("error"):
+        payload["error"] = acct["error"]
+    return _attach_live_extras(payload, client=client)
+
+
+_LIVE_ADVICE: dict[str, Any] = {"ts_ms": 0, "data": {}}
+
+
+def _live_advice(client: BinanceFuturesClient, acct: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """模型建议手数：按 90% 钱包保证金 ÷ 标的数分配预算，再除以标记价换成手数。
+
+    5 分钟缓存——这里要为每个目标多问一次标记价，不能跟着 2 秒的推送走。
+    """
+    now_ms = int(time.time() * 1000)
+    if now_ms - int(_LIVE_ADVICE["ts_ms"]) < 300_000:
+        return dict(_LIVE_ADVICE["data"])
+    # 先落时间戳：即使这次算空（没钱/没目标），5 分钟内也不重复打交易所
+    _LIVE_ADVICE["ts_ms"] = now_ms
+    lim = _live_limits()
+    wallet = float(acct.get("wallet_usdt") or 0)
+    if wallet <= 0:
+        _LIVE_ADVICE["data"] = {}
+        return {}
+    try:
+        targets = signal_targets(signal_cross_section(), {})
+    except Exception:
+        return dict(_LIVE_ADVICE["data"])
+    slots = max(1, int(lim["max_positions"]))
+    budget = min(float(lim["max_order_margin"]), wallet * float(lim["margin_target_pct"]) / slots)
+    table: dict[str, dict[str, Any]] = {}
+    for target in targets:
+        symbol = str(target.get("symbol") or "")
+        if not symbol:
+            continue
+        try:
+            mark = client.mark_price(symbol)
+        except Exception:
+            continue
+        lev = min(float(leverage_map(client).get(symbol) or 1.0), float(lim["max_leverage"]))
+        qty = floor_qty(client, symbol, budget * lev / mark) if mark else 0.0
+        table[symbol] = {
+            "side": target.get("side"),
+            "qty": qty,
+            "notional_usdt": round(qty * mark, 2),
+            "margin_usdt": round(budget, 2),
+            "leverage": lev,
+        }
+    _LIVE_ADVICE.update({"ts_ms": now_ms, "data": table})
+    return table
+
+
+def _attach_live_extras(payload: dict[str, Any], client: BinanceFuturesClient | None) -> dict[str, Any]:
+    """给实盘快照补上「当日盈亏 / 巡检 / 净值曲线 / 空状态原因」四块。
+
+    与主快照分开是为了让 early return（读不到 .env）也走同一条补全路径，
+    否则前端得为两种形状各写一套判空。
+    """
+    now_ms = int(time.time() * 1000)
+    payload["today_income"] = live_income(client, now_ms) if client is not None else {
+        "date": day_str(now_ms), "realized": None, "commission": None, "funding": None,
+        "source": "未读取到 .env",
+    }
+    payload["watch"] = live_watch_state()
+    payload["equity_curve"] = live_equity_curve()
+    payload["advice"] = _live_advice(client, payload.get("account") or {}) if client is not None else {}
+    payload["state"] = live_state_reason(payload)
+    if client is not None and not payload.get("error"):
+        equity = (payload.get("account") or {}).get("equity_usdt")
+        if equity:
+            append_live_equity(equity, (payload.get("account") or {}).get("available_usdt"))
+    return payload
+
+
+def live_state_reason(payload: dict[str, Any]) -> str:
+    """空状态原因码（红线 5.10）：无 key / 锁定 / 读取失败 / 无持仓 必须能分辨。"""
+    if not payload.get("has_keys"):
+        return "no_keys"
+    if payload.get("error"):
+        return "read_error"
+    if not payload.get("enabled"):
+        return "locked"
+    if not (payload.get("positions") or []):
+        return "no_positions"
+    return "ok"
+
+
+def live_income(client: BinanceFuturesClient, now_ms: int) -> dict[str, Any]:
+    """当日（UTC）已实现盈亏与手续费，来自 /fapi/v1/income 的日聚合。
+
+    与账户页共用 income_days()：它自带增量缓存，这里只再加一层 5 分钟 TTL，
+    否则大屏 2 秒一次推送会把 30 weight 的 income 请求打成限流。
+    """
+    now = time.time()
+    today = day_str(now_ms)
+    with _LIVE_LOCK:
+        cached = _LIVE_INCOME["data"]
+        if cached and now - float(_LIVE_INCOME["ts"]) < LIVE_INCOME_TTL_S and _LIVE_INCOME["date"] == today:
+            return cached
+    try:
+        days = income_days(client, now_ms)
+    except Exception as exc:
+        return {
+            "date": today, "realized": None, "commission": None, "funding": None,
+            "error": f"{type(exc).__name__}: {exc}", "source": "binance:/fapi/v1/income",
+        }
+    day = days.get(today)
+    data = {
+        "date": today,
+        "realized": round(day.realized, 4) if day else 0.0,
+        "commission": round(day.commission, 4) if day else 0.0,
+        "funding": round(day.funding, 4) if day else 0.0,
+        "pnl": round(day.trading_pnl, 4) if day else 0.0,
+        "source": "binance:/fapi/v1/income",
+    }
+    with _LIVE_LOCK:
+        _LIVE_INCOME.update({"ts": now, "date": today, "data": data})
+    return data
+
+
+def append_live_equity(equity_usdt: float, available_usdt: Any = None) -> None:
+    """实盘净值快照：默认 5 分钟一条，与模拟盘曲线分开落盘（不混用口径）。"""
+    now_ms = int(time.time() * 1000)
+    with _LIVE_LOCK:
+        last = int(_LIVE_EQUITY["last_ms"]) or _last_live_equity_ms()
+        if last and now_ms - last < LIVE_EQUITY_GAP_MS:
+            return
+        _LIVE_EQUITY["last_ms"] = now_ms
+    _append_log(LIVE_EQUITY, {
+        "ts_ms": now_ms,
+        "equity_usdt": round(float(equity_usdt), 6),
+        "available_usdt": None if available_usdt is None else round(float(available_usdt), 6),
+        "source": "binance:/fapi/v2/account",
+    })
+
+
+def _file_stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def _read_live_equity() -> list[dict[str, Any]]:
+    """按 mtime+size 缓存：大屏 2 秒一推，不能每次都把整个 jsonl 读一遍。"""
+    stamp = _file_stamp(LIVE_EQUITY)
+    if stamp is None:
+        return []
+    if _LIVE_CURVE_CACHE["stamp"] == stamp:
+        return _LIVE_CURVE_CACHE["rows"]
+    rows: list[dict[str, Any]] = []
+    for line in LIVE_EQUITY.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+            rows.append({"ts_ms": int(rec["ts_ms"]), "equity_usdt": float(rec["equity_usdt"])})
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+            continue  # 损坏行跳过，不猜值
+    _LIVE_CURVE_CACHE.update({"stamp": stamp, "rows": rows})
+    return rows
+
+
+def _last_live_equity_ms() -> int:
+    rows = _read_live_equity()
+    return int(rows[-1]["ts_ms"]) if rows else 0
+
+
+def live_equity_curve(limit: int = 288) -> list[dict[str, Any]]:
+    """大屏用的净值曲线：只回最后 N 条（默认 288 × 5 分钟 ≈ 24 小时）。"""
+    return _read_live_equity()[-max(1, int(limit)):]
+
+
+def live_watch_state() -> dict[str, Any]:
+    """最近一次巡检结果 + 近 24 小时的告警（live_watch 每 5 分钟追加一行）。"""
+    stamp = _file_stamp(LIVE_WATCH_LOG)
+    if stamp is None:
+        return {}
+    if _LIVE_WATCH_CACHE["stamp"] == stamp:
+        return _LIVE_WATCH_CACHE["data"]
+    rows: list[dict[str, Any]] = []
+    for line in LIVE_WATCH_LOG.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    last: dict[str, Any] = dict(rows[-1]) if rows else {}
+    since = int(time.time() * 1000) - 86_400_000
+    last["recent_alerts"] = [
+        alert
+        for rec in rows if int(rec.get("ts_ms") or 0) >= since
+        for alert in (rec.get("alerts") or [])
+    ][-8:]
+    _LIVE_WATCH_CACHE.update({"stamp": stamp, "data": last})
+    return last
+
+
+
+# ---------------------------------------------------------------- 请求体
+
+
+class PaperOrderBody(BaseModel):
+    symbol: str
+    side: str
+    quantity: float
+    order_type: str = "MARKET"
+    limit_price: float | None = None
+    tp_price: float | None = None
+    sl_price: float | None = None
+
+
+class LiveOrderBody(BaseModel):
+    symbol: str
+    side: str
+    quantity: float
+    confirm: str = ""
+    reduce_only: bool = False
+
+
+class OptimizeBody(BaseModel):
+    symbol: str = "BTCUSDT"
+    freq: str = "1h"
+    rounds: int = 3
+
+
+# ---------------------------------------------------------------- 实时推送
+# 看板自用 WS 推送，连接层由 Starlette 自带，不引入新依赖。
+# weight 纪律（agents.md §5.4）：只重算「有客户端订阅」的主题，且各主题有独立
+# 最小间隔。模拟/实盘快照只读本地账本 + 每个持仓一次 premiumIndex（weight 1），
+# 2s 一档 ≈ 每个持仓 30 weight/min，适合盯标记价；账户快照单次 = time 1 +
+# income 30（增量，只拉 3 天）+ account 5 = 36 weight，故账户仍留 15s 一档 ≈ 144/min。
+
+ACCOUNT_PUSH_S = 15.0
+TRADE_PUSH_S = 2.0
+PUSH_TICK_S = 2.0
+WS_TOPICS = ("account", "paper", "live")
+
+
+class WSHub:
+    """连接表 + 每连接的订阅主题；推送时只发给相关订阅者。"""
+
+    def __init__(self) -> None:
+        self._clients: dict[Any, set[str]] = {}
+        self._lock = asyncio.Lock()
+        self.loop: asyncio.AbstractEventLoop | None = None
+
+    async def add(self, ws: Any) -> None:
+        async with self._lock:
+            self._clients[ws] = set()
+
+    async def drop(self, ws: Any) -> None:
+        async with self._lock:
+            self._clients.pop(ws, None)
+
+    async def subscribe(self, ws: Any, topics: list[str]) -> None:
+        async with self._lock:
+            if ws in self._clients:
+                self._clients[ws] = {t for t in topics if t in WS_TOPICS}
+
+    def subscribed(self) -> set[str]:
+        out: set[str] = set()
+        for topics in self._clients.values():
+            out |= topics
+        return out
+
+    async def _send(self, targets: list[Any], payload: dict[str, Any]) -> None:
+        dead: list[Any] = []
+        for ws in targets:
+            try:
+                await ws.send_json(payload)
+            except Exception:  # 对端已断开：下一轮清理
+                dead.append(ws)
+        if dead:
+            async with self._lock:
+                for ws in dead:
+                    self._clients.pop(ws, None)
+
+    async def push_all(self, payload: dict[str, Any]) -> None:
+        async with self._lock:
+            targets = list(self._clients)
+        await self._send(targets, payload)
+
+    async def push_topic(self, topic: str, payload: dict[str, Any]) -> None:
+        async with self._lock:
+            targets = [ws for ws, topics in self._clients.items() if topic in topics]
+        await self._send(targets, payload)
+
+
+HUB = WSHub()
+
+
+def publish(payload: dict[str, Any]) -> None:
+    """同步端点里的即时推送入口：协程丢回事件循环，不阻塞请求线程。"""
+    loop = HUB.loop
+    if loop is None or loop.is_closed():
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(HUB.push_all(payload), loop)
+    except RuntimeError:  # 事件循环正在收尾
+        pass
+
+
+async def push_loop() -> None:
+    """按主题最小间隔重算快照；无订阅者时不产生任何交易所请求。"""
+    last: dict[str, float] = {}
+    while True:
+        await asyncio.sleep(PUSH_TICK_S)
+        try:
+            topics = HUB.subscribed()
+            if not topics:
+                last.clear()  # 无订阅者时清空计时，重新订阅后立刻推一次
+                continue
+            now = time.monotonic()
+            if "paper" in topics and now - last.get("paper", 0.0) >= TRADE_PUSH_S:
+                last["paper"] = now
+                await HUB.push_topic("paper", {"type": "paper", "data": await asyncio.to_thread(paper_payload)})
+            if "live" in topics and now - last.get("live", 0.0) >= TRADE_PUSH_S:
+                last["live"] = now
+                await HUB.push_topic("live", {"type": "live", "data": await asyncio.to_thread(live_payload)})
+            if "account" in topics and now - last.get("account", 0.0) >= ACCOUNT_PUSH_S:
+                last["account"] = now
+                await HUB.push_topic("account", {"type": "account", "data": await asyncio.to_thread(account_snapshot)})
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # 单次失败不打断循环，下个周期再试
+            continue
+
+
+# 数据轨：截面读的是 processed parquet 的最后一个 bar，没有东西更新它，
+# 加密池就会一直停在 11-30，而 REST 增量过的非加密白名单停在 12-04，
+# 两端混进同一张截面排序，排名本身就不成立。这里只补最近几根已收盘 bar，
+# 长历史仍然只走归档站（agents.md §5.3）。
+BAR_REFRESH_S = 300
+DATA_STATE: dict[str, Any] = {
+    "checked_ms": 0,
+    "as_of_ms": 0,
+    "newest_open_ms": 0,
+    "oldest_open_ms": 0,
+    "behind": 0,
+    "checked_symbols": 0,
+    "bars_added": 0,
+    "updated": 0,
+    "errors": [],
+}
+
+
+def refresh_bars_once() -> dict[str, Any]:
+    universe = load_config().get("universe") or {}
+    symbols = list(dict.fromkeys(
+        [str(s).upper() for s in (universe.get("symbols") or [])]
+        + [str(s).upper() for s in (universe.get("tradable") or [])]
+    ))
+    freq = str((universe.get("freqs") or ["1h"])[0])
+    summary = bars.refresh_all(new_client(), symbols, ROOT / "data" / "processed", interval=freq)
+    DATA_STATE.update({**summary, "checked_ms": int(time.time() * 1000)})
+    return summary
+
+
+async def bar_loop() -> None:
+    """每 BAR_REFRESH_S 检查一次：只有本地落后于「最后一根已收盘 bar」才真正去拉。"""
+    while True:
+        try:
+            await asyncio.to_thread(refresh_bars_once)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # 补数据失败不能拖垮驱动，只留痕
+            DATA_STATE.update({
+                "checked_ms": int(time.time() * 1000),
+                "errors": [{"symbol": "-", "error": f"{type(exc).__name__}: {exc}"}],
+            })
+        await asyncio.sleep(BAR_REFRESH_S)
+
+
+HEARTBEAT: dict[str, Any] = {"last_ms": 0, "sent": 0, "errors": 0}
+
+
+def _heartbeat_s() -> int:
+    try:
+        return max(0, int(float((_notify_cfg().get("heartbeat_s") or 0))))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _hhmm(ms: int | None) -> str:
+    if not ms:
+        return "—"
+    return time.strftime("%m-%d %H:%M", time.localtime(ms / 1000))
+
+
+def _public_url() -> str:
+    """frp 暴露出去的公网地址；留空时摘要不带链接（config.notify.public_url）。"""
+    try:
+        return str(_notify_cfg().get("public_url") or "").strip()
+    except Exception:
+        return ""
+
+
+def _heartbeat_due() -> bool:
+    """心跳是否到期：由驱动循环每拍检查，不再依赖独立协程常驻。"""
+    wait = _heartbeat_s()
+    if wait <= 0:
+        return False
+    last = int(HEARTBEAT.get("last_ms") or 0)
+    return (int(time.time() * 1000) - last) >= wait * 1000
+
+
+async def notify_heartbeat() -> None:
+    """定时推一条「还活着」：用户在飞书就能判断模型是在跟市场，还是卡住了。"""
+    if not NOTIFIER.available():
+        return
+    paper = paper_payload()
+    s = paper.get("scheduler") or {}
+    d = s.get("data") or {}
+    g = s.get("guard") or {}
+    newest = d.get("newest_open_ms") or 0
+    lag_h = None if not newest else max(0.0, (time.time() * 1000 - (newest + 3_600_000)) / 3_600_000)
+    quiet = 0
+    for row in reversed(s.get("drivers") or []):
+        if (row.get("actions") or []) or (row.get("guard_fills") or []) or row.get("blocked"):
+            break
+        quiet += 1
+    equity = paper.get("equity_usdt")
+    ret = paper.get("return_pct")
+    dd = paper.get("drawdown_pct")
+    positions = paper.get("positions") or []
+    # 摘要只放浮盈绝对值最大的 5 个，剩下的交给链接里的完整看板，避免卡片过长
+    top = sorted(positions, key=lambda p: abs(float(p.get("unrealized_usdt") or 0.0)), reverse=True)[:5]
+    pos_lines: list[str] = []
+    for p in top:
+        upl = p.get("unrealized_usdt")
+        pos_lines.append(
+            "· {} {} {} @ {} · 现价 {} · 浮盈 {}".format(
+                p.get("symbol"), p.get("side"), p.get("qty"),
+                p.get("entry_price"), p.get("mark_price"),
+                "—" if upl is None else f"{float(upl):+.2f}",
+            )
+        )
+    if len(positions) > len(top):
+        pos_lines.append(f"· 另有 {len(positions) - len(top)} 个持仓，打开看板查看")
+    try:
+        live = await asyncio.to_thread(live_payload)
+    except Exception as exc:  # 实盘读失败不能连累模拟盘摘要
+        live = {"error": f"{type(exc).__name__}: {exc}"}
+    lines = [
+        "**看板摘要 · 模拟盘**",
+        "时间 " + time.strftime("%m-%d %H:%M:%S"),
+        "",
+        "净值 {} · 收益率 {} · 回撤 {} · 成交 {} 笔".format(
+            "—" if equity is None else f"{float(equity):.2f}",
+            "—" if ret is None else f"{float(ret) * 100:+.2f}%",
+            "—" if dd is None else f"{float(dd) * 100:.2f}%",
+            paper.get("fill_count"),
+        ),
+        "截面时点 " + _hhmm(newest) + "（滞后 " + ("—" if lag_h is None else f"{lag_h:.1f} 小时") + "）",
+        "驱动 上次 {} · 连续 {} 拍无动作 · 本小时异动 {}/{}".format(
+            _hhmm(s.get("last_ms")), quiet, s.get("hour_count"), s.get("max_per_hour")
+        ),
+        "风控 观察 {} 个 · 确认 {} 拍 + {}".format(
+            len(g.get("watching") or []), g.get("confirm_ticks"), g.get("confirm_bar")
+        ),
+        "补洞 {} 标的 · 落后 {} · 错误 {}".format(
+            d.get("checked_symbols"), d.get("behind"), len(d.get("errors") or [])
+        ),
+        "",
+        f"**持仓 {len(positions)} 个**",
+        *(pos_lines or ["· 空仓"]),
+        "",
+        "**实盘**",
+        *_live_heartbeat_lines(live),
+    ]
+    url = _public_url()
+    if url:
+        lines += ["", f"[打开完整看板]({url})"]
+    await asyncio.to_thread(NOTIFIER.send, "\n".join(lines), "heartbeat")
+    HEARTBEAT["last_ms"] = int(time.time() * 1000)
+    HEARTBEAT["sent"] += 1
+
+
+def _fmt_num(value: Any, digits: int = 2, sign: bool = False) -> str:
+    try:
+        return f"{float(value):+.{digits}f}" if sign else f"{float(value):.{digits}f}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _live_heartbeat_lines(live: dict[str, Any]) -> list[str]:
+    """实盘一段：无持仓压成一行，有持仓才展开（群里摘要不抢模拟盘的主语）。"""
+    if not live.get("has_keys"):
+        return ["· 未配置密钥（.env 填 BINANCE_API_KEY / BINANCE_SECRET）"]
+    if live.get("error"):
+        return [f"· 读取失败：{live['error']}"]
+    acc = live.get("account") or {}
+    inc = live.get("today_income") or {}
+    today = live.get("today") or {}
+    positions = live.get("positions") or []
+    head = (
+        f"· 权益 {_fmt_num(acc.get('equity_usdt'))} · 未实现 {_fmt_num(acc.get('unrealized_usdt'), sign=True)}"
+        f" · 今日已实现 {_fmt_num(inc.get('realized'), sign=True)} · 手续费 {_fmt_num(inc.get('commission'))}"
+        f" · 今日 {today.get('orders')} 笔 / {_fmt_num(today.get('notional_usdt'))} USDT"
+    )
+    if not positions:
+        return [head + " · 无持仓"]
+    lines = [head + f" · 持仓 {len(positions)} 个"]
+    for pos in positions[:5]:
+        lines.append(
+            f"  · {pos.get('symbol')} {'多' if pos.get('side') == 'LONG' else '空'} "
+            f"{_fmt_num(pos.get('qty'), 4)} @ {_fmt_num(pos.get('entry_price'), 4)}"
+            f" · 浮盈 {_fmt_num(pos.get('unrealized_usdt'), sign=True)}"
+        )
+    watch = live.get("watch") or {}
+    unverified = [
+        i.get("symbol") for i in (watch.get("items") or [])
+        if (i.get("sl") or {}).get("present") is not True
+    ]
+    if unverified:
+        lines.append(f"  · 保护单待核 {len(unverified)} 个：{'、'.join(unverified[:5])}")
+    return lines
+
+
+async def bot_loop() -> None:
+    """常驻监听群消息：@机器人 或发「仓位」→ 回一张仓位卡 + 限时原地重绘。
+
+    走 `lark-cli event consume im.message.receive_v1 --as bot`（长连接），
+    失败就退避重连；判断逻辑在 src/web/bot.py，这里只管进程与调度。
+    """
+    cfg = _notify_cfg()
+    if not bool(cfg.get("bot_listen", False)) or not NOTIFIER.available():
+        return
+    keywords = tuple(str(k) for k in (cfg.get("detail_keywords") or bot.DEFAULT_KEYWORDS))
+    chats = {str(cfg.get("detail_chat_id") or "").strip(), str(cfg.get("chat_id") or "").strip()} - {""}
+    interval = float(cfg.get("detail_interval_s") or 30)
+    refresh_s = float(cfg.get("detail_refresh_s") or 0)
+
+    def render_paper() -> dict[str, Any]:
+        return build_detail_card(paper=paper_payload(), url=_public_url())
+
+    def render_live() -> dict[str, Any]:
+        live = live_payload()
+        return build_live_card(live=live, watch=live.get("watch") or {}, url=_public_url())
+
+    renders = {"paper": render_paper, "live": render_live}
+
+    argv = [NOTIFIER.cli_path, "event", "consume", "im.message.receive_v1", "--as", "bot"]
+    while True:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+            )
+        except OSError:
+            await asyncio.sleep(10)
+            continue
+        try:
+            assert proc.stdout is not None
+            async for raw in proc.stdout:
+                text = raw.decode("utf-8", "replace").strip()
+                if not text.startswith("{"):
+                    continue
+                try:
+                    event = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                if not bot.should_reply(event, keywords=keywords, chats=chats):
+                    continue
+                await asyncio.to_thread(
+                    bot.reply_with_cards,
+                    event,
+                    notifier=NOTIFIER,
+                    renders=renders,
+                    interval=interval,
+                    refresh_s=refresh_s,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # 单条事件处理失败不能拖垮监听
+            pass
+        finally:
+            with suppress(ProcessLookupError):
+                proc.terminate()
+            with suppress(Exception):
+                await proc.wait()
+        await asyncio.sleep(5)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    HUB.loop = asyncio.get_running_loop()
+    task = asyncio.create_task(push_loop())
+    auto = asyncio.create_task(scheduler_loop())
+    feed = asyncio.create_task(bar_loop())
+    talk = asyncio.create_task(bot_loop())
+    live_card = asyncio.create_task(live_card_loop())
+    live_auto = asyncio.create_task(live_auto_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        auto.cancel()
+        feed.cancel()
+        talk.cancel()
+        live_card.cancel()
+        live_auto.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        with suppress(asyncio.CancelledError):
+            await auto
+        with suppress(asyncio.CancelledError):
+            await feed
+        with suppress(asyncio.CancelledError):
+            await talk
+        with suppress(asyncio.CancelledError):
+            await live_card
+        with suppress(asyncio.CancelledError):
+            await live_auto
+        HUB.loop = None
+
+
+# ---------------------------------------------------------------- 路由
+
+
+app = FastAPI(title="Quanty 看板", docs_url=None, redoc_url=None, lifespan=lifespan)
+
+
+# ---------------------------------------------------------------- 公网访问口令
+# 本机 127.0.0.1 不需要口令（WEB_ACCESS_TOKEN 留空即完全保持原行为）；
+# 一旦用 frp / 隧道把 8600 暴露到公网，必须在 .env 设 WEB_ACCESS_TOKEN，
+# 否则任何拿到链接的人都能读模拟盘账本，还能调用 /api/paper/order 下单演练。
+# 口令只从 .env 读，不落前端文件、不写进 config.yaml（agents.md §4）。
+
+ACCESS_TOKEN_ENV = "WEB_ACCESS_TOKEN"
+ACCESS_COOKIE = "quanty_access"
+ACCESS_COOKIE_MAX_AGE = 30 * 86_400
+ACCESS_FORM_PATH = "/__auth"
+
+
+def access_token() -> str:
+    return (os.environ.get(ACCESS_TOKEN_ENV) or "").strip()
+
+
+def _token_ok(supplied: Any, expected: str) -> bool:
+    text = str(supplied or "").strip()
+    return bool(expected) and bool(text) and secrets.compare_digest(text, expected)
+
+
+def _with_access_cookie(response: Any, token: str) -> Any:
+    response.set_cookie(ACCESS_COOKIE, token, max_age=ACCESS_COOKIE_MAX_AGE, httponly=True, samesite="lax")
+    return response
+
+
+def _login_page(message: str = "") -> str:
+    tip = f'<p class="tip">{message}</p>' if message else ""
+    return (
+        "<!doctype html><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Quanty 看板</title>"
+        "<style>body{margin:0;min-height:100vh;display:grid;place-items:center;"
+        "background:#0f1115;color:#e6e8ee;font:15px/1.6 system-ui,sans-serif}"
+        "form{background:#171a21;padding:24px;border-radius:12px;border:1px solid #262b36;"
+        "width:min(320px,86vw)}h1{font-size:15px;margin:0 0 14px;font-weight:600}"
+        "input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;"
+        "border:1px solid #2d3340;background:#0f1115;color:#e6e8ee;font-size:15px}"
+        "button{margin-top:12px;width:100%;padding:10px;border:0;border-radius:8px;"
+        "background:#3b6cf0;color:#fff;font-size:15px;cursor:pointer}"
+        ".tip{margin:10px 0 0;color:#ff7b72;font-size:13px}</style>"
+        f"<form method='post' action='{ACCESS_FORM_PATH}'>"
+        "<h1>输入访问口令</h1>"
+        "<input name='token' type='password' autocomplete='current-password' autofocus>"
+        f"<button type='submit'>进入看板</button>{tip}</form>"
+    )
+
+
+@app.middleware("http")
+async def access_gate(request: Request, call_next):
+    expected = access_token()
+    if not expected:
+        return await call_next(request)
+    if request.method == "POST" and request.url.path == ACCESS_FORM_PATH:
+        # 只用 urlencoded 单字段，不引 python-multipart
+        body = (await request.body()).decode("utf-8", "replace")
+        form = parse_qs(body)
+        if _token_ok((form.get("token") or [""])[0], expected):
+            return _with_access_cookie(RedirectResponse("/", status_code=303), expected)
+        return HTMLResponse(_login_page("口令不对"), status_code=401)
+    query_token = request.query_params.get("token")
+    if _token_ok(query_token, expected):
+        # 口令只用于首次进入：换 cookie 后从 URL 上摘掉，避免链接被转发时带口令
+        url = str(request.url.remove_query_params("token"))
+        return _with_access_cookie(RedirectResponse(url, status_code=303), expected)
+    if _token_ok(request.cookies.get(ACCESS_COOKIE), expected) or _token_ok(
+        request.headers.get("x-access-token"), expected
+    ):
+        return await call_next(request)
+    return HTMLResponse(_login_page(), status_code=401)
+
+
+@app.websocket("/ws")
+async def ws_stream(websocket: WebSocket) -> None:
+    expected = access_token()
+    if expected and not (
+        _token_ok(websocket.cookies.get(ACCESS_COOKIE), expected)
+        or _token_ok(websocket.query_params.get("token"), expected)
+    ):
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    await HUB.add(websocket)
+    try:
+        while True:
+            msg = await websocket.receive_json()
+            if isinstance(msg, dict) and msg.get("type") == "subscribe":
+                topics = msg.get("topics") or []
+                await HUB.subscribe(websocket, [t for t in topics if isinstance(t, str)])
+    except WebSocketDisconnect:
+        pass
+    except Exception:  # 非法帧或异常断开：静默清理
+        pass
+    finally:
+        await HUB.drop(websocket)
+
+
+@app.get("/api/overview")
+def overview() -> dict[str, Any]:
+    config = load_config()
+    experiments = scan_experiments(ROOT / (config.get("paths") or {}).get("experiments", "experiments"))
+    return {
+        "generated_at_ms": int(time.time() * 1000),
+        "tz_note": "展示为北京时间，底层存储为 UTC（agents.md §4）",
+        "account": account_snapshot(),
+        "factors": factor_status(config, experiments),
+        "experiments": experiments,
+        "coverage": data_coverage(config),
+        "tasks": task_status(config),
+        "paper": paper_payload(),
+        "live": live_payload(),
+        "optimize": OPTIMIZER.status(config),
+    }
+
+
+@app.get("/api/market")
+def market(symbol: str = "BTCUSDT", interval: str = "1h", limit: int = 180) -> dict[str, Any]:
+    try:
+        return market_snapshot(symbol, interval, limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # 网络/代理/交易所错误一律显式返回，不编造行情
+        raise HTTPException(status_code=502, detail=f"行情读取失败：{type(exc).__name__}: {exc}") from exc
+
+
+@app.get("/api/paper")
+def paper_state() -> dict[str, Any]:
+    return paper_payload()
+
+
+@app.post("/api/paper/order")
+def paper_order(body: PaperOrderBody) -> dict[str, Any]:
+    try:
+        client = new_client()
+        receipt = PAPER.place_order(
+            client,
+            body.symbol.strip().upper(),
+            body.side.strip().upper(),
+            body.quantity,
+            body.order_type,
+            body.limit_price,
+            body.tp_price,
+            body.sl_price,
+        )
+    except TradeRejected as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"模拟盘下单失败：{type(exc).__name__}: {exc}") from exc
+    paper = paper_payload()
+    publish({"type": "paper", "data": paper})  # 其他窗口无需刷新即可看到这笔成交
+    return {"ok": True, "receipt": receipt, "paper": paper}
+
+
+@app.post("/api/paper/reset")
+def paper_reset(cash: float | None = None) -> dict[str, Any]:
+    PAPER.reset(cash)
+    paper = paper_payload()
+    publish({"type": "paper", "data": paper})
+    return {"ok": True, "paper": paper}
+
+
+@app.get("/api/news/accuracy")
+def news_accuracy() -> dict[str, Any]:
+    """整点保底预测的事后成绩单：1h/4h/24h 命中率、多空平均收益、秩相关。"""
+    return {"ok": True, "accuracy": news_gate.accuracy()}
+
+
+# ---------------------------------------------------------------- 因子建仓（演练）
+# 把截面因子读数落成纸面建仓：只写 data/paper 账本，不碰实盘。
+# 因子有效性来自 experiments/ 的实测报告，不在代码里硬编码好看的 IC/IR（红线 5.11）；
+# 报告里 passed=false 时照样允许演练，但响应与页面都明写「未过门槛」。
+
+PAPER_SIGNAL_FACTOR = "feat_lowvol_20"
+# 仓位规模不再固定：单笔 1R 由组合风险预算决定（config.portfolio / risk_context），
+# 名义 = 1R ÷ 止损宽度，再受单笔保证金上限与组合总预算约束。
+# 归档通过的因子是 feat_vol_20（预登记 direction=negative，run_cycle 判定 PASS）。
+# features.py 里 feat_lowvol_20 = -feat_vol_20，排序完全等价，所以下单读 lowvol，
+# 证据读 vol_20 的归档报告并按预登记方向取反——不能指向从未预登记的 lowvol 报告。
+PAPER_SIGNAL_REPORT = ROOT / "experiments" / "research_cs_feat_vol_20_holdout.json"
+PAPER_SIGNAL_EVIDENCE_FEATURE = "feat_vol_20"
+PAPER_SIGNAL_EVIDENCE_DIRECTION = "negative"
+SIGNAL_LOG = ROOT / "data" / "paper" / "signals.jsonl"
+
+# 保护价位按波动自适应：1h ATR(14) 的 sl_atr_mult 倍做止损（=1R）、tp_atr_mult 倍做止盈；
+# ATR 占比过小会被手续费吃掉，过大等于没保护，所以夹在 0.2%–5% 之间。
+# 5×ATR ≈ 3.3R：止盈必须比复核轨的 +3R 清仓更远，否则阶梯止盈走不到就被整笔兑现。
+ATR_WINDOW = 14
+DEFAULT_SIGNAL: dict[str, Any] = {
+    "sl_atr_mult": 1.5,
+    "tp_atr_mult": 5.0,
+    "tp_widen_min_r": 0.05,
+    "rank_enter_pct": 0.40,
+    "rank_exit_pct": 0.60,
+}
+ATR_RATIO_MIN = 0.002
+ATR_RATIO_MAX = 0.05
+# 排序门槛：ATR 太小说明这根 K 线基本没波动（死标的/长期停盘），
+# 这类标的会被 lowvol20 排到最前面，但它们不是「低波」，而是「没成交」，必须剔出截面。
+MIN_ATR_RATIO = 0.0005
+# 白名单最多 6 个标的，每边上限就按白名单规模给；MAX_AUTO_TARGETS 是防呆闸，
+# 目标数超过它说明白名单被改坏或排序串了，宁可不动也不许一次开一堆仓。
+AUTO_TARGETS_PER_SIDE = 6
+MAX_AUTO_TARGETS = 6
+
+
+def _atr_ratio(df: pd.DataFrame) -> float | None:
+    """最后一根已入库 K 线上的 ATR / close；不足窗口就返回 None，不硬凑。"""
+    if len(df) < ATR_WINDOW + 1:
+        return None
+    prev_close = df["close"].shift(1)
+    true_range = pd.concat(
+        [df["high"] - df["low"], (df["high"] - prev_close).abs(), (df["low"] - prev_close).abs()],
+        axis=1,
+    ).max(axis=1)
+    atr = true_range.rolling(ATR_WINDOW, min_periods=ATR_WINDOW).mean().iloc[-1]
+    close = float(df["close"].iloc[-1])
+    if not close or pd.isna(atr):
+        return None
+    return float(atr) / close
+
+
+def signal_evidence() -> dict[str, Any]:
+    """读归档报告里的因子指标与 config 里的门槛，缺失就留空，不猜。
+
+    报告里存的是 feat_vol_20 原值（IC 为负）；下单用的是它的负数 lowvol，
+    所以这里按预登记方向取反后再判定，避免看板把「负 IC」直接当成未通过。
+    """
+    thresholds = (load_config().get("research") or {}).get("factor_thresholds") or {}
+    out: dict[str, Any] = {
+        "factor": PAPER_SIGNAL_FACTOR,
+        "evidence_factor": PAPER_SIGNAL_EVIDENCE_FEATURE,
+        "direction": PAPER_SIGNAL_EVIDENCE_DIRECTION,
+        "report": str(PAPER_SIGNAL_REPORT.relative_to(ROOT)),
+        "thresholds": thresholds,
+        "ic_mean": None,
+        "ic_ir": None,
+        "ic_positive_ratio": None,
+        "passed": None,
+        "label": None,
+        "n_periods": None,
+    }
+    try:
+        rows = json.loads(PAPER_SIGNAL_REPORT.read_text(encoding="utf-8"))
+    except Exception:  # 报告缺失时前端显示缺口，而不是编一个指标
+        return out
+    for row in rows:
+        if row.get("feature") != PAPER_SIGNAL_EVIDENCE_FEATURE:
+            continue
+        ic, ir, pos = row.get("ic_mean"), row.get("ic_ir"), row.get("ic_positive_ratio")
+        flip = PAPER_SIGNAL_EVIDENCE_DIRECTION == "negative"
+        ic = -ic if (flip and ic is not None) else ic
+        ir = -ir if (flip and ir is not None) else ir
+        pos = 1 - pos if (flip and pos is not None) else pos
+        out.update({
+            "ic_mean": ic,
+            "ic_ir": ir,
+            "ic_positive_ratio": pos,
+            "label": row.get("label"),
+            "n_periods": row.get("n_periods"),
+            "passed": _evidence_passed(thresholds, ic, ir, pos),
+        })
+        break
+    return out
+
+
+def _evidence_passed(
+    thresholds: dict[str, Any],
+    ic: float | None,
+    ir: float | None,
+    pos: float | None,
+) -> bool | None:
+    """按 agents.md §5.8 的门槛判定；IC 与 IR 取绝对值，符号由预登记方向固定。"""
+    if ic is None or ir is None or pos is None:
+        return None
+    return bool(
+        abs(ic) >= float(thresholds.get("ic_min", 0.03))
+        and abs(ir) >= float(thresholds.get("ir_min", 0.5))
+        and pos >= float(thresholds.get("ic_positive_ratio_min", 0.55))
+    )
+
+
+_SIGNAL_CACHE: dict[str, Any] = {"key": None, "data": None}
+
+
+def _signal_stamp(symbols: list[str]) -> tuple[float, int]:
+    """用 parquet/配置的 mtime 做缓存键：数据没变就不重复读 92 个文件。"""
+    base = ROOT / "data" / "processed" / "1h"
+    latest = 0.0
+    count = 0
+    for s in symbols:
+        try:
+            latest = max(latest, (base / f"{s}.parquet").stat().st_mtime)
+            count += 1
+        except OSError:
+            continue
+    try:
+        latest = max(latest, CONFIG_PATH.stat().st_mtime)
+    except OSError:
+        pass
+    return (round(latest, 3), count)
+
+
+def signal_cross_section() -> dict[str, Any]:
+    """截面读数：每个标的取本地最新已入库 1h K 线的因子值。
+
+    feat_lowvol_20 = -std(log_ret, 20)，IC 为正 → 低波动一端预期收益更高，
+    故按因子值从高到低排序，前半做多、后半做空。
+    本地 parquet 不保证含当天 K 线（REST 补洞不在本接口职责内），as_of_ms 明示截面时点。
+    """
+    universe_cfg = load_config().get("universe") or {}
+    base_symbols = [str(s).upper() for s in (universe_cfg.get("symbols") or [])]
+    tradable_symbols = [str(s).upper() for s in (universe_cfg.get("tradable") or [])]
+    # 白名单标的可能不在归档池里（上市晚/非加密），但其数据已用 REST 落到同一目录，
+    # 必须一起参与截面排序，否则它们永远没有排名、也就永远没有方向。
+    symbols = list(dict.fromkeys(base_symbols + tradable_symbols))
+    stamp = _signal_stamp(symbols)
+    if _SIGNAL_CACHE["key"] == stamp and _SIGNAL_CACHE["data"] is not None:
+        cached = _SIGNAL_CACHE["data"]
+        return {**cached, "rows": [dict(r) for r in cached["rows"]], "cached": True}
+    rows: list[dict[str, Any]] = []
+    missing: list[str] = []
+    for symbol in symbols:
+        path = ROOT / "data" / "processed" / "1h" / f"{symbol}.parquet"
+        if not path.exists():
+            missing.append(symbol)
+            continue
+        series = pd.read_parquet(path, columns=[PAPER_SIGNAL_FACTOR])[PAPER_SIGNAL_FACTOR].dropna()
+        if series.empty:
+            missing.append(symbol)
+            continue
+        atr = _atr_ratio(pd.read_parquet(path, columns=["high", "low", "close"]))
+        rows.append({
+            "symbol": symbol,
+            "factor": round(float(series.iloc[-1]), 8),
+            "atr_pct": None if atr is None else round(min(max(atr, ATR_RATIO_MIN), ATR_RATIO_MAX), 6),
+            "atr_raw": None if atr is None else round(atr, 8),
+            "as_of_ms": int(series.index[-1].timestamp() * 1000),
+        })
+
+    rows.sort(key=lambda r: r["factor"], reverse=True)
+    excluded = [r["symbol"] for r in rows if r["atr_raw"] is None or r["atr_raw"] < MIN_ATR_RATIO]
+    rows = [r for r in rows if r["atr_raw"] is not None and r["atr_raw"] >= MIN_ATR_RATIO]
+
+    tradable = {str(s).upper() for s in ((load_config().get("universe") or {}).get("tradable") or [])}
+    signal_cfg = _signal_cfg()
+    risk = risk_context()
+    half = max(1, len(rows) // 2)
+    for i, row in enumerate(rows, start=1):
+        row["rank"] = i
+        row["tradable"] = not tradable or row["symbol"] in tradable
+        row.update(_priced_row(row, "BUY" if i <= half else "SELL", signal_cfg))
+        row.update(sized_row(row, risk))
+
+    stamps = {r["as_of_ms"] for r in rows}
+    result = {
+        "factor": PAPER_SIGNAL_FACTOR,
+        "risk": risk,
+        "rows": rows,
+        "excluded_count": len(excluded),
+        "universe_size": len(symbols),
+        "missing_count": len(missing),
+        "missing_sample": missing[:5],
+        "aligned": len(stamps) <= 1,
+        "as_of_ms": max(stamps) if stamps else None,
+        "evidence": signal_evidence(),
+        "cached": False,
+    }
+    _SIGNAL_CACHE["key"] = stamp
+    _SIGNAL_CACHE["data"] = {**result, "rows": [dict(r) for r in rows]}
+    return result
+
+
+def leverage_for(sl_pct: float | None) -> float:
+    """模型按波动定杠杆：要求强平距离至少 2 倍止损距离，再封顶 MAX_LEVERAGE。
+
+    止损越宽 → 允许的杠杆越低；算出来不足 1 倍就按 1 倍（现货口径）。
+    """
+    if not sl_pct:
+        return 1.0
+    raw = 1.0 / (2 * abs(sl_pct))
+    return float(max(1, min(int(MAX_LEVERAGE), int(raw))))
+
+
+DEFAULT_PORTFOLIO: dict[str, Any] = {
+    "enabled": True,
+    "sizing": "risk",          # risk：按 1R 反推名义；margin：按保证金占用目标反推名义
+    "margin_target_pct": 0.0,  # sizing=margin 时，总保证金占权益比例（1.0 = 全部权益做保证金）
+    "risk_per_trade_pct": 0.005,
+    "total_risk_pct": 0.03,
+    "margin_cap_pct": 0.10,
+    "derisk_dd_pct": 0.05,
+    "halt_dd_pct": 0.10,
+    "peak_tolerance": 0.01,
+}
+
+
+def _portfolio_cfg() -> dict[str, Any]:
+    return {**DEFAULT_PORTFOLIO, **(load_config().get("portfolio") or {})}
+
+
+def _gate_cfg() -> dict[str, Any]:
+    cfg = load_config()
+    gate = dict(cfg.get("news_gate") or {})
+    # lark-cli 通常只装在插件目录里，不在服务进程的 PATH 上：
+    # 闸门没写死路径时沿用 notify 段那份绝对路径，否则服务进程里永远取不到新闻。
+    if not str(gate.get("cli_path") or "").strip():
+        gate["cli_path"] = (cfg.get("notify") or {}).get("cli_path") or "lark-cli"
+    return news_gate._cfg(gate)
+
+
+def _daily_cfg() -> dict[str, Any]:
+    return {
+        "enabled": False, "hour_bj": 8, "chat_id": "",
+        "csv": "data/meta/daily_review.csv",
+        **(load_config().get("daily_review") or {}),
+    }
+
+
+def _run_daily_review(now_ms: int, cfg: dict[str, Any]) -> dict[str, Any]:
+    """结算 → 追加 CSV → 推「持仓复盘」群。通知失败只记录，不影响驱动。"""
+    payload = paper_payload()
+    try:
+        live = live_payload()
+    except Exception as exc:  # 实盘读失败也要出模拟盘复盘，字段留空即可
+        live = {"error": f"{type(exc).__name__}: {exc}"}
+    rep = daily.build(
+        payload, ROOT / "data" / "paper", now_ms,
+        news=news_gate.accuracy(), live=live, live_dir=LIVE_DIR,
+    )
+    csv_path = ROOT / str(cfg.get("csv") or "data/meta/daily_review.csv")
+    if daily.has_day(csv_path, rep["date"]):
+        return {"ts_ms": now_ms, "day": rep["date"], "skipped": "当天已复盘"}
+    daily.append_csv(csv_path, rep)
+    ncfg = _notify_cfg()
+    notifier = FeishuNotifier(
+        chat_id=str(cfg.get("chat_id") or ""),
+        identity=str(ncfg.get("identity") or "bot"),
+        enabled=bool(ncfg.get("enabled", True)),
+        log_path=NOTIFY_LOG,
+        cli_path=str(ncfg.get("cli_path") or ""),
+    )
+    sent = notifier.send(daily.markdown(rep), "daily_review")
+    return {"ts_ms": now_ms, "day": rep["date"], "csv": str(csv_path), "ok": bool(sent.get("ok"))}
+
+
+def risk_context(marks: dict[str, float] | None = None) -> dict[str, Any]:
+    """组合层风险预算：权益、单笔 1R、组合总预算、回撤降档系数。
+
+    权益按标记价重估；某个标的没取到标记价就退回建仓价（未实现按 0 计），
+    宁可少算不可虚高。峰值落盘带容差，避免每拍写 state.json。
+    """
+    cfg = _portfolio_cfg()
+    state = PAPER.load()
+    marks = marks or {}
+    unrealized = 0.0
+    for symbol, pos in (state.get("positions") or {}).items():
+        qty = float(pos.get("qty") or 0)
+        if qty == 0:
+            continue
+        entry = float(pos.get("entry_price") or 0)
+        unrealized += (float(marks.get(symbol) or entry) - entry) * qty
+    equity = float(state.get("cash_usdt") or 0) + unrealized
+    peak = PAPER.mark_peak(equity, float(cfg["peak_tolerance"]))
+    dd = (peak - equity) / peak if peak > 0 else 0.0
+    if not cfg["enabled"]:
+        scale = 1.0
+    elif dd >= float(cfg["halt_dd_pct"]):
+        scale = 0.0
+    elif dd >= float(cfg["derisk_dd_pct"]):
+        scale = 0.5
+    else:
+        scale = 1.0
+    return {
+        "enabled": bool(cfg["enabled"]),
+        "equity_usdt": round(equity, 4),
+        "peak_equity_usdt": round(peak, 4),
+        "drawdown_pct": round(dd, 6),
+        "scale": scale,
+        "halted": scale == 0.0,
+        "r_usdt": round(float(cfg["risk_per_trade_pct"]) * equity * scale, 4),
+        "total_risk_usdt": round(float(cfg["total_risk_pct"]) * equity * scale, 4),
+        "margin_cap_usdt": round(float(cfg["margin_cap_pct"]) * equity, 4),
+    }
+
+
+def open_risk_usdt(positions: dict[str, Any]) -> float:
+    """组合当前占用的初始风险：每笔按「建仓价 → 当前止损」计，移损到保本后归零。"""
+    total = 0.0
+    for pos in positions.values():
+        qty = float(pos.get("qty") or 0)
+        sl = pos.get("sl_price")
+        if qty == 0 or sl is None:
+            continue
+        entry = float(pos.get("entry_price") or 0)
+        per_unit = (entry - float(sl)) if qty > 0 else (float(sl) - entry)
+        total += max(0.0, per_unit) * abs(qty)
+    return total
+
+
+def sized_row(row: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    """把风险预算换算成名义与保证金，写回 row。
+
+    1R 固定为 ctx.r_usdt，所以名义 = r / 止损宽度：宽止损的标的名义更小，
+    低波标的被单笔保证金上限截断（风险随之低于预算，而不是反过来放大杠杆）。
+    """
+    sl_pct = row.get("sl_pct")
+    lev = float(row.get("leverage") or 1.0)
+    if sl_pct in (None, 0) or ctx["equity_usdt"] <= 0 or ctx["r_usdt"] <= 0:
+        return {**row, "notional_usdt": 0.0, "margin_usdt": 0.0, "risk_usdt": 0.0}
+    risk_pct = abs(float(sl_pct))
+    margin_each = float(ctx.get("margin_each_usdt") or 0.0)
+    if margin_each > 0:  # 保证金模式：先分配保证金，再由模型按 ATR 定的杠杆换算名义
+        margin = min(margin_each, float(ctx["margin_cap_usdt"]))
+        notional = margin * lev
+    else:                # 风险模式：1R 固定，反推名义
+        notional = min(ctx["r_usdt"] / risk_pct, ctx["margin_cap_usdt"] * lev)
+        margin = notional / lev
+    return {
+        **row,
+        "notional_usdt": round(notional, 2),
+        "margin_usdt": round(margin, 2),
+        "risk_usdt": round(notional * risk_pct, 2),
+    }
+
+
+def _priced_row(row: dict[str, Any], side: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    """按方向重算保护价与杠杆：缓冲区沿用旧方向时，止损/止盈的符号必须跟着翻。"""
+    atr = row.get("atr_pct")
+    sl_mult = float(cfg["sl_atr_mult"])
+    tp_mult = float(cfg["tp_atr_mult"])
+    out: dict[str, Any] = {"side": side}
+    if atr is None:
+        out["sl_pct"] = None
+        out["tp_pct"] = None
+    else:  # 空头方向相反：止损在上、止盈在下
+        out["sl_pct"] = round(sl_mult * atr, 6) if side == "SELL" else round(-sl_mult * atr, 6)
+        out["tp_pct"] = round(-tp_mult * atr, 6) if side == "SELL" else round(tp_mult * atr, 6)
+    out["leverage"] = leverage_for(out["sl_pct"])
+    return out
+
+
+def _held_sides() -> dict[str, str]:
+    """当前持仓方向：供缓冲区判定，空仓的标的不会出现在这里。"""
+    positions = PAPER.load().get("positions") or {}
+    out: dict[str, str] = {}
+    for symbol, pos in positions.items():
+        qty = float(pos.get("qty", 0))
+        if qty != 0:
+            out[symbol] = "BUY" if qty > 0 else "SELL"
+    return out
+
+
+def signal_targets(signal: dict[str, Any], held: dict[str, str] | None = None) -> list[dict[str, Any]]:
+    """可下单的目标：白名单标的 + 排名缓冲带 + 每边最多 AUTO_TARGETS_PER_SIDE 个。
+
+    缓冲带是为了砍换手：排名进 rank_enter_pct 以内才做多、掉出 rank_exit_pct 才做空；
+    夹在中间（缓冲区）时不产生新判断——已有持仓维持原方向，空仓标的不进目标集。
+    这样排名在中线附近抖动时不会来回翻仓，省下每次全换约 0.46% 的手续费。
+    """
+    cfg = _signal_cfg()
+    risk = risk_context()
+    enter = float(cfg["rank_enter_pct"])
+    exit_ = float(cfg["rank_exit_pct"])
+    n = len(signal.get("rows") or [])
+    rows = [r for r in signal.get("rows", []) if r.get("tradable")]
+    longs: list[dict[str, Any]] = []
+    shorts: list[dict[str, Any]] = []
+    for row in rows:
+        pct = row["rank"] / n if n else 1.0
+        if pct <= enter:
+            side = "BUY"
+        elif pct > exit_:
+            side = "SELL"
+        else:
+            side = (held or {}).get(row["symbol"])
+            if side is None:
+                continue
+        priced = sized_row({**row, **_priced_row(row, side, cfg)}, risk)
+        (longs if side == "BUY" else shorts).append(priced)
+    return longs[:AUTO_TARGETS_PER_SIDE] + shorts[:AUTO_TARGETS_PER_SIDE]
+
+
+class PaperSignalBody(BaseModel):
+    margin_usdt: float | None = None  # 显式传值 = 手工覆盖；留空走组合风险预算
+    reset: bool = False
+
+
+@app.get("/api/paper/signal")
+def paper_signal() -> dict[str, Any]:
+    return signal_cross_section()
+
+
+@app.post("/api/paper/signal-build")
+def paper_signal_build(body: PaperSignalBody) -> dict[str, Any]:
+    signal = signal_cross_section()
+    targets = signal_targets(signal, _held_sides())
+    if not targets:
+        raise HTTPException(
+            status_code=409,
+            detail="没有可交易标的落在目标侧：白名单 universe.tradable 内无标的进入前/后 3，本次不建仓",
+        )
+    if len(targets) > MAX_AUTO_TARGETS:
+        raise HTTPException(
+            status_code=409,
+            detail=f"目标 {len(targets)} 个，超过上限 {MAX_AUTO_TARGETS}，拒绝建仓（检查 universe.tradable）",
+        )
+    margin = None if body.margin_usdt is None else float(body.margin_usdt)
+    if margin is not None and not 1 <= margin <= 10_000:
+        raise HTTPException(status_code=400, detail=f"单标的保证金需在 1–10000 USDT，收到 {margin}")
+    risk = risk_context()
+    if margin is None and risk["halted"]:
+        raise HTTPException(
+            status_code=409,
+            detail=f"权益回撤 {risk['drawdown_pct']:.1%} 触发组合熔断（halt_dd_pct），本次只平不开",
+        )
+    try:
+        client = new_client()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"读取 .env 失败：{type(exc).__name__}: {exc}") from exc
+
+    if body.reset:
+        PAPER.reset()
+
+    receipts: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for row in targets:
+        try:
+            lev = float(row.get("leverage") or 1.0)
+            notional = margin * lev if margin is not None else float(row.get("notional_usdt") or 0)
+            mark = client.mark_price(row["symbol"])
+            quantity = round(notional / mark, 8)
+            tp_pct = row.get("tp_pct")
+            sl_pct = row.get("sl_pct")
+            tp_price = round(mark * (1 + tp_pct), 8) if tp_pct is not None else None
+            sl_price = round(mark * (1 + sl_pct), 8) if sl_pct is not None else None
+            receipt = PAPER.place_order(
+                client, row["symbol"], row["side"], quantity, "MARKET", None, tp_price, sl_price, lev,
+                base_qty=quantity,
+            )
+            receipts.append({
+                "symbol": row["symbol"],
+                "side": row["side"],
+                "rank": row["rank"],
+                "factor": row["factor"],
+                "atr_pct": row.get("atr_pct"),
+                "leverage": lev,
+                "mark_price": mark,
+                "quantity": quantity,
+                "notional_usdt": round(quantity * mark, 4),
+                "tp_price": tp_price,
+                "sl_price": sl_price,
+                "ts_ms": receipt.get("ts_ms"),
+            })
+        except Exception as exc:  # 单标的失败不拖垮其余，错误原样返回
+            errors.append({"symbol": row["symbol"], "side": row["side"], "error": f"{type(exc).__name__}: {exc}"})
+
+    record = {
+        "ts_ms": int(time.time() * 1000),
+        "action": "SIGNAL_BUILD",
+        "margin_usdt": margin,
+        "risk": risk,
+        "per_position_notional": {r["symbol"]: r.get("notional_usdt") for r in receipts},
+        "reset": bool(body.reset),
+        "signal": {k: signal[k] for k in ("factor", "as_of_ms", "aligned", "rows", "universe_size", "missing_count", "missing_sample", "evidence")},
+        "receipts": receipts,
+        "errors": errors,
+    }
+    try:
+        SIGNAL_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with SIGNAL_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        errors.append({"symbol": "-", "side": "-", "error": "信号记录写入失败（成交已发生，需手工补记录）"})
+
+    paper = paper_payload()
+    publish({"type": "paper", "data": paper})
+    return {"ok": not errors, "signal": signal, "receipts": receipts, "errors": errors, "paper": paper}
+
+
+# ---------------------------------------------------------------- 驱动层（只针对纸面账本）
+# 五层职责，改一层不影响其余：
+#   传感器（何时算）→ 仲裁（去重/冷却/预算）→ 风控闸（能不能动）→ 执行（幂等对齐）→ 通知（飞书）
+#
+# 三条传感器轨：
+#   1) 定时 tick_s：价格不动也按最新截面对齐，顺手补 PROTECT / 漏单；
+#   2) 价格异动：已持仓标的相对上次采样 ≥price_move 触发，单标的冷却 price_cooldown_s；
+#   3) 保护价越线：风控轨，由 src/web/guard.py 的 ProtectiveGuard 判定，
+#      **永远在线**——关掉重对齐不等于关掉止损。
+# 另有持仓复核轨（src/web/exit_rules.py）：与风控共用同一批标记价，每 eval_s 秒
+# 判一次「保本移损 / 阶梯止盈 / 峰值回吐」，只动持仓层，不改截面排名。
+# 后期加轨：在 DRIVERS 里注册一个返回 DriverEvent 的函数即可，主循环不用改。
+PAPER_AUTO_ENABLED = True  # 只影响重对齐轨；实盘没有任何自动下单路径
+
+DEFAULT_DRIVE: dict[str, Any] = {
+    "tick_s": 60,
+    "active_tick_s": 30,          # 活跃时段的对齐节拍：量能 ≥ active_volume_ratio 时生效
+    "active_volume_ratio": 1.2,   # 最近 1h 量 ÷ 前 20 根均量，白名单平均
+    "poll_s": 5,
+    "price_move": 0.01,
+    "price_cooldown_s": 300,
+    "max_per_hour": 12,
+    "reopen_cooldown_s": 0,
+    "restore_tolerance": 0.02,
+}
+DEFAULT_GUARD: dict[str, Any] = {
+    "immediate": True,
+    "confirm_ticks": 3,
+    "confirm_bar": "1m",
+    "first_reduce": 0.5,
+    "max_reduce_times": 2,
+    "step_cooldown_s": 60,
+}
+# 持仓复核轨（src/web/exit_rules.py）：每 60 秒重判「继续持有 / 移动止损 / 部分止盈 / 清仓」。
+# 只决定持仓层怎么落袋，不改截面排名——排名仍按每小时已收盘的 1h bar 更新（红线 5.2）。
+DEFAULT_EXIT: dict[str, Any] = {
+    "enabled": True,
+    "eval_s": 60,
+    "action_cooldown_s": 300,
+    "ladder_r": [1.0, 2.0, 3.0],
+    "trim_fraction": 0.5,
+    "giveback_r": 0.5,
+}
+DEFAULT_NOTIFY: dict[str, Any] = {
+    "enabled": True,
+    "chat_id": "",
+    "identity": "bot",
+    "min_interval_s": 60,
+}
+
+DRIVER_LOG = ROOT / "data" / "paper" / "drivers.jsonl"
+REBALANCE_LOG = ROOT / "data" / "paper" / "rebalance.jsonl"
+GUARD_LOG = ROOT / "data" / "paper" / "guard.jsonl"
+NOTIFY_LOG = ROOT / "data" / "paper" / "notify.jsonl"
+
+
+def _drive_cfg() -> dict[str, Any]:
+    return {**DEFAULT_DRIVE, **(load_config().get("drive") or {})}
+
+
+def _guard_cfg() -> dict[str, Any]:
+    return {**DEFAULT_GUARD, **(load_config().get("guard") or {})}
+
+
+def _exit_cfg() -> dict[str, Any]:
+    return {**DEFAULT_EXIT, **(load_config().get("exit") or {})}
+
+
+def _signal_cfg() -> dict[str, Any]:
+    return {**DEFAULT_SIGNAL, **(load_config().get("signal") or {})}
+
+
+def _notify_cfg() -> dict[str, Any]:
+    return {**DEFAULT_NOTIFY, **(load_config().get("notify") or {})}
+
+
+# 运行时开关：不用改配置、不用重启就能停掉逐拍推送
+NOTIFY_RUNTIME: dict[str, Any] = {"every_tick": None}
+
+
+def _every_tick() -> bool:
+    if NOTIFY_RUNTIME["every_tick"] is not None:
+        return bool(NOTIFY_RUNTIME["every_tick"])
+    return bool(_notify_cfg().get("every_tick"))
+
+
+@app.post("/api/notify/every-tick")
+def set_every_tick(enabled: bool) -> dict[str, Any]:
+    NOTIFY_RUNTIME["every_tick"] = bool(enabled)
+    return {"ok": True, "every_tick": _every_tick()}
+
+
+GUARD = ProtectiveGuard(
+    immediate=bool(_guard_cfg().get("immediate", True)),
+    confirm_ticks=int(_guard_cfg().get("confirm_ticks") or 3),
+    first_reduce=float(_guard_cfg().get("first_reduce") or 0.5),
+    max_reduce_times=int(_guard_cfg().get("max_reduce_times") or 2),
+    step_cooldown_s=float(_guard_cfg().get("step_cooldown_s") or 60),
+)
+EXIT = exit_rules.ExitReviewer(
+    enabled=bool(_exit_cfg().get("enabled", True)),
+    eval_s=float(_exit_cfg().get("eval_s") or 60),
+    action_cooldown_s=float(_exit_cfg().get("action_cooldown_s") or 300),
+    ladder_r=[float(x) for x in (_exit_cfg().get("ladder_r") or [1.0, 2.0, 3.0])],
+    trim_fraction=float(_exit_cfg().get("trim_fraction") or 0.5),
+    giveback_r=float(_exit_cfg().get("giveback_r") or 0.5),
+    time_stop_days=float(_exit_cfg().get("time_stop_days") or 0),
+)
+# 本帧被主动止盈动过的标的 → 动作时刻。截面没换帧之前 rebalance 不回补、也不重开，
+# 否则刚落袋的仓位下一拍就被「补回目标规模 / 重新建仓」买回来，止盈等于白做。
+EXIT_LOCK: dict[str, int] = {}
+# 本帧被止损清仓的标的 → 止损时刻。止损后该标的在这一帧彻底封杀（死亡冷却），
+# 禁止立刻反手或再次买入；下一帧截面重算后自动复活。
+DEATH_LOCK: dict[str, int] = {}
+NOTIFIER = FeishuNotifier(
+    chat_id=str(_notify_cfg().get("chat_id") or ""),
+    identity=str(_notify_cfg().get("identity") or "bot"),
+    enabled=bool(_notify_cfg().get("enabled", True)),
+    min_interval_s=float(_notify_cfg().get("min_interval_s") or 60),
+    log_path=NOTIFY_LOG,
+    cli_path=str(_notify_cfg().get("cli_path") or ""),
+)
+
+SCHEDULER: dict[str, Any] = {
+    "last_ms": 0,
+    "next_ms": 0,
+    "last_as_of": 0,
+    "last": None,
+    "last_trigger": None,
+    "last_reason": "",
+    "log": [],
+    "guard": [],
+    "notify": None,
+    "gate": None,
+    "gate_flip": None,
+    "forecast_hour": None,
+    "forecast": None,
+    "review_day": None,
+    "review": None,
+    "session": None,
+    "_marks": {},
+    "_move_at": {},
+    "hour": None,
+    "hour_count": 0,
+}
+
+
+@dataclass(frozen=True)
+class DriverEvent:
+    """传感器产出的「该算一次了」信号；只描述为什么算，不描述算什么。"""
+
+    name: str
+    reason: str
+
+
+_SESSION_CACHE: dict[str, Any] = {"ts": 0.0, "value": {}}
+
+
+def active_session(now: float | None = None) -> dict[str, Any]:
+    """活跃时段：不看日历，看市场自己的量。
+
+    口径：白名单标的最近一根已收盘 1h bar 的成交量 ÷ 前 20 根均量，取平均。
+    ≥ active_volume_ratio（默认 1.2）判为活跃，此时对齐节拍从 tick_s 收到 active_tick_s。
+    只用本地 parquet，不发请求；60 秒缓存，避免每 5 秒读一遍盘。
+    """
+    now = time.time() if now is None else now
+    if _SESSION_CACHE["value"] and now - float(_SESSION_CACHE["ts"]) < 60:
+        return _SESSION_CACHE["value"]
+    drive = _drive_cfg()
+    ratios: list[float] = []
+    for symbol in _tradable_symbols():
+        path = ROOT / "data" / "processed" / "1h" / f"{symbol}.parquet"
+        if not path.exists():
+            continue
+        try:
+            vol = pd.read_parquet(path, columns=["volume"])["volume"].astype(float)
+        except Exception:
+            continue
+        if len(vol) < 25:
+            continue
+        base = float(vol.iloc[-21:-1].mean())
+        if base > 0:
+            ratios.append(float(vol.iloc[-1]) / base)
+    ratio = sum(ratios) / len(ratios) if ratios else None
+    threshold = float(drive.get("active_volume_ratio") or 1.2)
+    value = {
+        "active": bool(ratio is not None and ratio >= threshold),
+        "ratio": round(ratio, 3) if ratio is not None else None,
+        "threshold": threshold,
+        "symbols": len(ratios),
+        "tick_s": float(drive.get("active_tick_s") or 30) if ratio is not None and ratio >= threshold
+        else float(drive.get("tick_s") or 60),
+    }
+    _SESSION_CACHE.update({"ts": now, "value": value})
+    return value
+
+
+def drv_timer(ctx: dict[str, Any]) -> DriverEvent | None:
+    """定时轨：距上次对齐满 tick_s 就来一次；活跃时段自动收成 active_tick_s。"""
+    session = active_session()
+    SCHEDULER["session"] = session
+    tick_s = float(session.get("tick_s") or ctx["drive"]["tick_s"])
+    tick_ms = tick_s * 1000
+    if ctx["now_ms"] - SCHEDULER["last_ms"] < tick_ms:
+        return None
+    tag = "（活跃时段）" if session.get("active") else ""
+    return DriverEvent("timer", f"距上次对齐已满 {int(tick_s)} 秒{tag}")
+
+
+def drv_price(ctx: dict[str, Any]) -> DriverEvent | None:
+    """价格异动轨：已持仓标的相对上次采样越线就触发，单标的独立冷却。
+
+    逐拍比较（采样间隔约 10 秒），所以阈值语义是「短时间内跳了 1%」，
+    缓慢阴跌不会反复触发——那种情况由定时轨负责对齐。
+    """
+    move = float(ctx["drive"]["price_move"])
+    cooldown = float(ctx["drive"]["price_cooldown_s"])
+    hits: list[tuple[str, float]] = []
+    for symbol, price in ctx["marks"].items():
+        old = ctx["prev"].get(symbol)
+        if not old:
+            continue
+        change = price / old - 1
+        if abs(change) < move:
+            continue
+        if ctx["now"] - SCHEDULER["_move_at"].get(symbol, 0.0) < cooldown:
+            continue
+        hits.append((symbol, change))
+    if not hits:
+        return None
+    for symbol, _ in hits:  # 冷却逐个盖章，否则未中选标的下拍会重复命中
+        SCHEDULER["_move_at"][symbol] = ctx["now"]
+    symbol, change = max(hits, key=lambda item: abs(item[1]))
+    return DriverEvent("price", f"{symbol} 相对上次采样 {change * 100:+.2f}%（{len(hits)} 个标的越线）")
+
+
+# 注册顺序即优先级：价格异动优先于定时（异动更有信息量，定时兜底）。
+DRIVERS: dict[str, Any] = {"price": drv_price, "timer": drv_timer}
+
+
+def audit_positions(
+    signal: dict[str, Any],
+    blocked_symbols: set[str] | None = None,
+    trimmed_symbols: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """每拍体检：逐个持仓判断「是否仍符合建仓条件」，只判断、不产生任何副作用。
+
+    这是驱动真正产出判断的地方——不是比对截面时点，而是回答每个持仓有没有违背：
+    掉出目标集、方向反了、规模被减过、保护价缺失、还是被风控锁住。
+    """
+    blocked = blocked_symbols or set()
+    trimmed = trimmed_symbols or set()
+    wanted = {r["symbol"]: r for r in signal_targets(signal, _held_sides())}
+    restore_tol = float(_drive_cfg()["restore_tolerance"])
+    out: list[dict[str, Any]] = []
+    for symbol, pos in PAPER.load()["positions"].items():
+        qty = float(pos.get("qty", 0))
+        if qty == 0:
+            continue
+        row = wanted.get(symbol)
+        base = float(pos.get("base_qty") or 0)
+        size_pct = round(100.0 * abs(qty) / base, 1) if base > 0 else 100.0
+        item = {
+            "symbol": symbol,
+            "side": "LONG" if qty > 0 else "SHORT",
+            "qty": round(qty, 8),
+            "base_qty": round(base, 8),
+            "size_pct": size_pct,
+            "rank": (row or {}).get("rank"),
+            "verdict": "OK",
+            "advice": "HOLD",
+            "reason": "",
+        }
+        if row is None:
+            item.update(verdict="VIOLATE", advice="CLOSE", reason="已掉出目标集")
+        elif (qty > 0) != (row["side"] == "BUY"):
+            item.update(verdict="VIOLATE", advice="FLIP", reason=f"方向反转，目标 {row['side']}")
+        elif pos.get("tp_price") is None or pos.get("sl_price") is None:
+            item.update(verdict="VIOLATE", advice="PROTECT", reason="缺止盈止损")
+        elif base > 0 and base - abs(qty) > base * restore_tol:
+            if symbol in blocked:
+                item.update(verdict="WATCH", advice="WAIT", reason="低于目标规模，止损越线观察中暂不补")
+            elif symbol in trimmed:
+                item.update(verdict="WATCH", advice="WAIT", reason="已主动止盈减仓，本帧不补回")
+            else:
+                item.update(verdict="VIOLATE", advice="RESTORE", reason="低于目标规模，应补回")
+        else:
+            item["reason"] = f"排名 {row['rank']} · 方向与规模一致"
+        out.append(item)
+    out.sort(key=lambda x: (x["verdict"] == "OK", x["symbol"]))
+    return out
+
+
+def rebalance_paper(blocked_symbols: set[str] | None = None, marks: dict[str, float] | None = None) -> dict[str, Any]:
+    """把纸面持仓对齐到截面目标；返回本次动作明细，供页面展示。
+
+    `blocked_symbols`：风控闸正在观察（越线未确认）的标的。这些标的即使方向正确、
+    数量不足也不回补——价格还在止损外面的时候补仓等于逆着插针加仓。
+    `marks`：本拍的标记价，用于把权益按市价重估（组合风险预算的分母）。
+    """
+    signal = signal_cross_section()
+    rows = signal["rows"]
+    drive = _drive_cfg()
+    reopen_cooldown_s = float(drive["reopen_cooldown_s"])
+    restore_tol = float(drive["restore_tolerance"])
+    blocked_symbols = blocked_symbols or set()
+    # 主动止盈动过的标的：本帧截面内不回补、不重开，换帧后自动解除。
+    as_of = int(signal.get("as_of_ms") or 0)
+    locked = {s for s, ts in EXIT_LOCK.items() if as_of and ts >= as_of}
+    dead = {s for s, ts in DEATH_LOCK.items() if as_of and ts >= as_of}
+    audit = audit_positions(signal, blocked_symbols, locked)
+    thresholds = (load_config().get("research") or {}).get("factor_thresholds") or {}
+    min_symbols = int(thresholds.get("min_symbols_per_cross_section") or 5)
+    now_ms = int(time.time() * 1000)
+    if len(rows) < min_symbols:
+        return {
+            "ok": False,
+            "blocked": f"截面只有 {len(rows)} 个标的，低于门槛 {min_symbols}，不重算（agents.md §5.8）",
+            "ran_ms": now_ms,
+            "actions": [],
+            "audit": audit,
+            "errors": [],
+        }
+
+    wanted = {r["symbol"]: r for r in signal_targets(signal, _held_sides())}
+    if not wanted:
+        return {"ok": False, "blocked": "白名单内没有标的进入前/后 3，无需再平衡", "ran_ms": now_ms, "actions": [], "audit": audit, "errors": []}
+    # 安全闸：目标数超过「每边上限 × 2」说明白名单/排序出了问题，
+    # 宁可不动作，也不允许一次开出几十个仓位。
+    if len(wanted) > MAX_AUTO_TARGETS:
+        return {
+            "ok": False,
+            "blocked": f"目标 {len(wanted)} 个，超过上限 {MAX_AUTO_TARGETS}，拒绝执行（检查 universe.tradable）",
+            "ran_ms": now_ms,
+            "actions": [],
+            "audit": audit,
+            "errors": [],
+        }
+    try:
+        client = new_client()
+    except Exception as exc:
+        return {"ok": False, "blocked": f"读取 .env 失败：{type(exc).__name__}: {exc}", "ran_ms": now_ms, "actions": [], "audit": audit, "errors": []}
+
+    # 组合层风险预算：权益按本拍标记价重估，回撤降档在这里一次性定档。
+    risk = risk_context(marks)
+    _pcfg = _portfolio_cfg()
+    if str(_pcfg.get("sizing") or "risk") == "margin":
+        # 保证金模式：把目标保证金按「待开标的数」均分，杠杆仍由 ATR 决定。
+        # 已有持仓也算作一份占用，避免加仓时把总保证金顶穿目标。
+        slots = max(1, len(wanted))
+        risk = {
+            **risk,
+            "margin_each_usdt": (
+                risk["equity_usdt"] * float(_pcfg.get("margin_target_pct") or 0) * float(risk["scale"]) / slots
+            ),
+        }
+    actions: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    notes: list[str] = []
+    closed_at: dict[str, int] = {}
+    for f in PAPER.load().get("fills") or []:  # 倒序，取每个标的最新的止盈/止损
+        sym, typ = f.get("symbol"), f.get("type")
+        if typ in ("TP", "SL") and sym and sym not in closed_at:
+            closed_at[sym] = int(f.get("ts_ms") or 0)
+
+    # 1) 先平掉不在目标里的
+    for symbol, pos in list(PAPER.load()["positions"].items()):
+        qty = float(pos.get("qty", 0))
+        if qty == 0 or symbol in wanted:
+            continue
+        try:
+            PAPER.place_order(client, symbol, "SELL" if qty > 0 else "BUY", abs(qty), "MARKET")
+            actions.append({"symbol": symbol, "action": "CLOSE", "quantity": round(abs(qty), 8)})
+        except Exception as exc:
+            errors.append({"symbol": symbol, "action": "CLOSE", "error": f"{type(exc).__name__}: {exc}"})
+
+    # 2) 再按目标建仓 / 反向翻仓；方向已对就跳过，但保护价缺失要补齐
+    def levels(mark: float, row: dict[str, Any]) -> tuple[float | None, float | None]:
+        tp_pct, sl_pct = row.get("tp_pct"), row.get("sl_pct")
+        tp = round(mark * (1 + tp_pct), 8) if tp_pct is not None else None
+        sl = round(mark * (1 + sl_pct), 8) if sl_pct is not None else None
+        return tp, sl
+
+    for symbol, row in wanted.items():
+        pos = PAPER.load()["positions"].get(symbol)
+        qty = float(pos.get("qty", 0)) if pos else 0.0
+        want_long = row["side"] == "BUY"
+        if qty != 0 and (qty > 0) == want_long:
+            if pos and (pos.get("tp_price") is None or pos.get("sl_price") is None):
+                try:
+                    mark = client.mark_price(symbol)
+                    tp, sl = levels(mark, row)
+                    PAPER.set_protective(symbol, tp, sl)
+                    actions.append({"symbol": symbol, "action": "PROTECT", "tp_price": tp, "sl_price": sl})
+                except Exception as exc:
+                    errors.append({"symbol": symbol, "action": "PROTECT", "error": f"{type(exc).__name__}: {exc}"})
+            # 止盈只向更宽方向对齐（基准是建仓价，不是现价，避免变成追踪止盈）：
+            # ATR 定出的目标比现有 TP 更远时外移，让复核轨 +1R/+2R/+3R 先跑；
+            # 反向（TP 更近）不收紧——收紧止盈等于改策略，不做静默变更。
+            # 移动量不足 tp_widen_min_r 个 R 视为噪声（建仓那两笔标记价差），不动。
+            tp_pct = row.get("tp_pct")
+            entry = float((pos or {}).get("entry_price") or 0)
+            current_tp = (pos or {}).get("tp_price")
+            one_r = abs(entry - float((pos or {}).get("base_sl") or (pos or {}).get("sl_price") or 0))
+            if tp_pct is not None and entry > 0 and one_r > 0 and pos is not None:
+                want_tp = round(entry * (1 + tp_pct), 8)
+                min_move = one_r * float(_signal_cfg()["tp_widen_min_r"])
+                if current_tp is None:
+                    improve = min_move
+                else:
+                    improve = (want_tp - float(current_tp)) if qty > 0 else (float(current_tp) - want_tp)
+                if improve >= min_move:
+                    try:
+                        PAPER.set_protective(symbol, want_tp, None)
+                        actions.append({
+                            "symbol": symbol, "action": "WIDEN_TP",
+                            "tp_price": want_tp, "old_tp": current_tp,
+                        })
+                    except Exception as exc:
+                        errors.append({"symbol": symbol, "action": "WIDEN_TP", "error": f"{type(exc).__name__}: {exc}"})
+            # 首触减半之后把仓位补回原规模：以建仓时的 base_qty 为目标，
+            # 不用当前价重算数量，否则价格漂移会天天产生无意义的小额补单。
+            base_qty = float((pos or {}).get("base_qty") or 0)
+            gap = base_qty - abs(qty)
+            if base_qty > 0 and gap > base_qty * restore_tol:
+                if symbol in blocked_symbols:
+                    notes.append(f"{symbol} 仍在止损越线观察中，本次不补回 {gap:.8g}")
+                    continue
+                if symbol in locked:
+                    notes.append(f"{symbol} 已主动止盈减仓，本帧不补回（换帧后按目标规模回补）")
+                    continue
+                if (pos or {}).get("trimmed_ms"):
+                    notes.append(f"{symbol} 已按阶梯止盈减过仓，不再补回原规模")
+                    continue
+                try:
+                    mark = client.mark_price(symbol)
+                    PAPER.place_order(
+                        client, symbol, row["side"], round(gap, 8), "MARKET",
+                        leverage=float(pos.get("leverage") or row.get("leverage") or 1.0),
+                    )
+                    actions.append({
+                        "symbol": symbol,
+                        "action": "RESTORE",
+                        "side": row["side"],
+                        "quantity": round(gap, 8),
+                        "mark_price": mark,
+                    })
+                except Exception as exc:
+                    errors.append({"symbol": symbol, "action": "RESTORE", "error": f"{type(exc).__name__}: {exc}"})
+            continue
+        if qty != 0:
+            try:
+                PAPER.place_order(client, symbol, "SELL" if qty > 0 else "BUY", abs(qty), "MARKET")
+                actions.append({"symbol": symbol, "action": "FLIP_CLOSE", "quantity": round(abs(qty), 8)})
+            except Exception as exc:
+                errors.append({"symbol": symbol, "action": "FLIP_CLOSE", "error": f"{type(exc).__name__}: {exc}"})
+                continue
+        if symbol in dead:
+            notes.append(f"{symbol} 本帧已止损离场，封杀到下一根 1h 截面再评估")
+            continue
+        last_stop = closed_at.get(symbol, 0)
+        if last_stop and now_ms - last_stop < reopen_cooldown_s * 1000:
+            left = int((reopen_cooldown_s * 1000 - (now_ms - last_stop)) / 60000)
+            notes.append(f"{symbol} 刚被止盈/止损平掉，冷却剩余 {left} 分钟，本次不开")
+            continue
+        if symbol in locked:
+            notes.append(f"{symbol} 本帧已主动止盈离场，等下一根 1h 截面再决定是否重开")
+            continue
+        if risk["halted"]:
+            notes.append(
+                f"{symbol} 权益已从峰值回撤 {risk['drawdown_pct']:.1%}，触发组合熔断，本帧只平不开"
+            )
+            continue
+        # 消息面：每个标的独立判一次（同一条资讯对 BTC 和黄金的含意不同），
+        # 逆着消息面按 opposed_action 处理——half 半仓开（保留分散度）、block 直接不开。
+        gate = news_gate.assess(
+            symbol, row["side"],
+            {"price": (marks or {}).get(symbol), "atr_pct": row.get("atr_pct"), "rank": row.get("rank")},
+            _gate_cfg(),
+        )
+        if gate.get("opposed") and gate.get("action") == "block":
+            notes.append(
+                f"{symbol} 消息面逆势否决 {row['side']}（{gate.get('score')}）："
+                f"{gate.get('reason') or '无理由'}，样本 {gate.get('items')} 条"
+            )
+            continue
+        sized = sized_row(row, risk)
+        if gate.get("opposed"):  # 逆势但保留仓位：名义/保证金/风险一并减半
+            sized = {
+                **sized,
+                "notional_usdt": round(float(sized["notional_usdt"]) * 0.5, 2),
+                "margin_usdt": round(float(sized["margin_usdt"]) * 0.5, 2),
+                "risk_usdt": round(float(sized["risk_usdt"]) * 0.5, 2),
+            }
+        notional = float(sized.get("notional_usdt") or 0)
+        if notional < MIN_ORDER_NOTIONAL:
+            notes.append(
+                f"{symbol} 按风险预算只允许 {notional:.2f} USDT 名义，低于交易所最小 "
+                f"{MIN_ORDER_NOTIONAL:.0f}，跳过"
+            )
+            continue
+        # 组合总预算：按「建仓价 → 当前止损」的剩余风险累加，移损到保本的那笔不再占额度。
+        used_risk = open_risk_usdt(PAPER.load()["positions"])
+        if used_risk + float(sized["risk_usdt"]) > risk["total_risk_usdt"] + 1e-9:
+            notes.append(
+                f"{symbol} 组合风险已用 {used_risk:.2f}，再加 {sized['risk_usdt']:.2f} 超过预算 "
+                f"{risk['total_risk_usdt']:.2f} USDT，跳过"
+            )
+            continue
+        try:
+            lev = float(row.get("leverage") or 1.0)
+            mark = client.mark_price(symbol)
+            quantity = round(notional / mark, 8)
+            tp, sl = levels(mark, row)
+            PAPER.place_order(
+                client, symbol, row["side"], quantity, "MARKET",
+                None, tp, sl, lev, base_qty=quantity, base_sl=sl,
+            )
+            actions.append({
+                "symbol": symbol,
+                "action": "OPEN",
+                "side": row["side"],
+                "quantity": quantity,
+                "price": mark,
+                "leverage": lev,
+                "notional_usdt": round(quantity * mark, 4),
+                "risk_usdt": sized["risk_usdt"],
+                "tp_price": tp,
+                "sl_price": sl,
+                "gate": gate if gate.get("items") else None,   # 开仓时依据的消息面判断，随推送发到群里
+            })
+        except Exception as exc:
+            errors.append({"symbol": symbol, "action": "OPEN", "error": f"{type(exc).__name__}: {exc}"})
+
+    result = {
+        "ok": not errors,
+        "blocked": None,
+        "ran_ms": now_ms,
+        "as_of_ms": signal["as_of_ms"],
+        "risk": risk,
+        "actions": actions,
+        "errors": errors,
+        "notes": notes,
+        "audit": audit,
+    }
+    try:
+        with REBALANCE_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({**result, "signal_rows": rows}, ensure_ascii=False) + "\n")
+    except Exception:
+        result["log_error"] = "再平衡记录写入失败"
+    return result
+
+
+def drv_marks(client: BinanceFuturesClient) -> dict[str, float]:
+    """采样已持仓标的的标记价：风控与异动都只关心手上有仓的东西。
+
+    先用批量端点（1 次请求，weight 10）取全部，失败再退回逐个取；
+    止损判定必须用标记价，不能用最新成交价（插针会误杀）。
+    """
+    symbols = list(PAPER.load().get("positions") or {})
+    if not symbols:
+        return {}
+    try:
+        marks = client.mark_prices(symbols)
+        if marks:
+            return marks
+    except Exception:
+        pass  # 批量失败不能拖垮这一拍，退回逐个取
+    out: dict[str, float] = {}
+    for symbol in symbols:
+        try:
+            out[symbol] = client.mark_price(symbol)
+        except Exception:
+            continue  # 单个标的取价失败不影响其余
+    return out
+
+
+def closed_bar_close(client: BinanceFuturesClient, symbol: str, interval: str) -> float | None:
+    """最近一根**已收盘** K 线的收盘价（红线 5.2：未完结蜡烛必须丢弃）。
+
+    插针的判定依据就是这个值：标记价瞬时越线、但这根 K 线收盘已回到止损内侧，
+    说明是插针而不是真突破。
+    """
+    span_ms = {"1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000}.get(interval)
+    try:
+        df = client.fetch_latest_klines(symbol, interval, limit=3)
+    except Exception:
+        return None
+    if df is None or df.empty:
+        return None
+    if span_ms is not None:
+        now_ms = int(time.time() * 1000)
+        df = df[df["open_time"].astype("int64") + span_ms <= now_ms]
+    elif len(df) > 1:
+        df = df.iloc[:-1]
+    if df.empty:
+        return None
+    return float(df["close"].iloc[-1])
+
+
+def guard_pass(client: BinanceFuturesClient, marks: dict[str, float]) -> dict[str, Any]:
+    """风控轨：按保护价判观察/减仓/清仓。永远在线，不受 PAPER_AUTO_ENABLED 影响。"""
+    interval = str(_guard_cfg().get("confirm_bar") or "1m")
+    positions = PAPER.load().get("positions") or {}
+    GUARD.prune(set(positions))
+    now_ms = int(time.time() * 1000)
+    fills: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    watching: dict[str, dict[str, Any]] = {}
+
+    for symbol, pos in list(positions.items()):
+        qty = float(pos.get("qty", 0) or 0)
+        mark = marks.get(symbol)
+        if qty == 0 or mark is None:
+            continue
+        verdict = GUARD.evaluate(
+            symbol, qty, pos.get("tp_price"), pos.get("sl_price"), mark, now_ms,
+            bar_close_getter=lambda s=symbol: closed_bar_close(client, s, interval),
+        )
+        if verdict.action == ACTION_WATCH:
+            watching[symbol] = verdict.as_dict(symbol, mark)
+            continue
+        if verdict.action not in (ACTION_REDUCE, ACTION_CLOSE):
+            continue
+        close_qty = round(abs(qty) * verdict.fraction, 8)
+        if close_qty <= 0:
+            continue
+        try:
+            receipt = PAPER.place_order(
+                client, symbol, "SELL" if qty > 0 else "BUY", close_qty, "MARKET",
+                leverage=float(pos.get("leverage") or 1.0),
+                reason=verdict.kind,
+            )
+        except Exception as exc:
+            errors.append({"symbol": symbol, "action": verdict.kind, "error": f"{type(exc).__name__}: {exc}"})
+            continue
+        if verdict.action == ACTION_CLOSE:
+            GUARD.release(symbol)
+            if verdict.kind == KIND_SL:
+                # 止损即死亡：本帧不允许反手或再次买入，等下一帧截面重算才复活。
+                DEATH_LOCK[symbol] = now_ms
+        fills.append({
+            "symbol": symbol,
+            "action": verdict.action,
+            "kind": verdict.kind,
+            "fraction": verdict.fraction,
+            "quantity": close_qty,
+            "price": receipt.get("price"),
+            "realized_pnl_usdt": receipt.get("realized_pnl_usdt"),
+            "level": verdict.level,
+            "reason": verdict.reason,
+        })
+
+    SCHEDULER["guard"] = list(watching.values())
+    exits = exit_review(client, marks, acted={f["symbol"] for f in fills}, now_ms=now_ms, errors=errors)
+    if fills or exits or errors:
+        _append_log(GUARD_LOG, {"ts_ms": now_ms, "fills": fills, "exits": exits, "errors": errors})
+    return {"fills": fills, "errors": errors, "watching": list(watching.values()), "exits": exits}
+
+
+def exit_review(
+    client: BinanceFuturesClient,
+    marks: dict[str, float],
+    *,
+    acted: set[str],
+    now_ms: int,
+    errors: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """持仓复核轨：每 60 秒判一次「保本移损 / 部分止盈 / 清仓」，与保护价共用标记价。
+
+    与风控轨同一拍已经动过的标的不再叠加，避免一次采样里被平两次。
+    """
+    positions = PAPER.load().get("positions") or {}
+    EXIT.prune(set(positions))
+    # 锁只对「当前这一帧」有效，过期即可回收；清仓后的标的已不在 positions 里，
+    # 不能按持仓剪枝，否则下一个 60 秒就会把它重新开回来。
+    for locks in (EXIT_LOCK, DEATH_LOCK):
+        for symbol, ts in list(locks.items()):
+            if now_ms - ts > 2 * 3_600_000:
+                locks.pop(symbol, None)
+    out: list[dict[str, Any]] = []
+    for symbol, pos in list(positions.items()):
+        if symbol in acted:
+            continue
+        qty = float(pos.get("qty", 0) or 0)
+        mark = marks.get(symbol)
+        if qty == 0 or mark is None:
+            continue
+        opened = pos.get("opened_ms")
+        if not opened:
+            # 老仓位没有建仓时间：从本次启动起计时，时间止损才不会永远不生效。
+            opened = now_ms
+            try:
+                PAPER.set_opened(symbol, opened)
+            except Exception:
+                pass
+        verdict = EXIT.evaluate(
+            symbol, qty, float(pos.get("entry_price") or 0),
+            pos.get("base_sl") or pos.get("sl_price"), mark, now_ms,
+            opened_ms=int(opened),
+        )
+        if verdict.action == exit_rules.ACTION_HOLD:
+            continue
+        if verdict.action == exit_rules.ACTION_TRAIL:
+            current = pos.get("sl_price")
+            better = current is None or (
+                qty > 0 and float(verdict.sl_price) > float(current)
+            ) or (qty < 0 and float(verdict.sl_price) < float(current))
+            if not better:
+                continue
+            try:
+                PAPER.set_protective(symbol, None, verdict.sl_price)
+            except Exception as exc:
+                errors.append({"symbol": symbol, "action": "TRAIL", "error": f"{type(exc).__name__}: {exc}"})
+                continue
+            out.append({
+                **verdict.as_dict(symbol, mark),
+                "quantity": None,
+                "price": None,
+                "realized_pnl_usdt": None,
+            })
+            continue
+
+        close_qty = round(abs(qty) * verdict.fraction, 8)
+        if close_qty <= 0:
+            continue
+        try:
+            receipt = PAPER.place_order(
+                client, symbol, "SELL" if qty > 0 else "BUY", close_qty, "MARKET",
+                leverage=float(pos.get("leverage") or 1.0),
+                reason="PTP",
+            )
+        except Exception as exc:
+            errors.append({"symbol": symbol, "action": verdict.action, "error": f"{type(exc).__name__}: {exc}"})
+            continue
+        if verdict.action == exit_rules.ACTION_CLOSE:
+            GUARD.release(symbol)
+            EXIT.release(symbol)
+        elif verdict.action == exit_rules.ACTION_TRIM:
+            try:
+                PAPER.set_trimmed(symbol, now_ms)
+            except Exception:
+                pass
+        # 减仓与清仓都要锁住本帧：否则 rebalance 下一拍会按目标规模补回 / 重新开仓
+        EXIT_LOCK[symbol] = now_ms
+        out.append({
+            **verdict.as_dict(symbol, mark),
+            "quantity": close_qty,
+            "price": receipt.get("price"),
+            "realized_pnl_usdt": receipt.get("realized_pnl_usdt"),
+        })
+
+    return out
+
+
+def _append_log(path: Path, record: dict[str, Any]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def drv_log(entry: dict[str, Any]) -> None:
+    SCHEDULER["log"] = (SCHEDULER["log"] + [entry])[-40:]
+    _append_log(DRIVER_LOG, entry)
+
+
+DRIVER_LABELS = {"price": "价格异动", "timer": "定时对齐", "guard": "风控触发"}
+
+# 上次推送过的消息面方向。重启后为空，于是重启后第一次有方向的判断就会推一条，
+# 让群里立刻能看到 DeepSeek 在判什么；之后只在方向翻转时才发。
+GATE_STATE: dict[str, str] = {"pushed_bias": ""}
+
+
+def _tradable_symbols() -> list[str]:
+    return [str(s).upper() for s in ((load_config().get("universe") or {}).get("tradable") or [])]
+
+
+async def gate_watch() -> None:
+    """每拍核一次消息面（内部 5 分钟缓存），只在方向翻转时推一条。
+
+    与开仓闸门共用同一次判断：这里先算好落到缓存，rebalance 里再取就是零成本，
+    所以「开仓附带依据」和「翻转提醒」看到的是同一个分数，不会互相打架。
+    """
+    cfg = _gate_cfg()
+    if not cfg.get("enabled"):
+        return
+    gate = await asyncio.to_thread(news_gate.market, cfg)
+    SCHEDULER["gate"] = gate
+    bias = gate.get("bias") or "neutral"
+    if bias == "neutral" or bias == GATE_STATE["pushed_bias"]:
+        return
+    prev = GATE_STATE["pushed_bias"]
+    GATE_STATE["pushed_bias"] = bias
+    SCHEDULER["gate_flip"] = {"from": prev, "to": bias, "ts_ms": int(time.time() * 1000)}
+    if not NOTIFIER.available():
+        return
+    SCHEDULER["notify"] = await asyncio.to_thread(
+        NOTIFIER.send,
+        build_gate_message(gate, prev, str(cfg.get("opposed_action") or "half")),
+        "gate_flip",
+    )
+
+
+async def notify_driver(
+    *,
+    trigger: str,
+    reason: str,
+    result: dict[str, Any],
+    guard: dict[str, Any],
+) -> None:
+    """只有真产生了动作 / 风控触发 / 失败才推；纯定时空跑不推，避免刷群。"""
+    if not (
+        result.get("actions") or result.get("errors")
+        or guard.get("fills") or guard.get("exits") or guard.get("errors")
+    ):
+        return
+    # 合并窗口按「消息类型」分键：止损/止盈这类仓内动作不能被同一分钟内的
+    # 定时对齐消息吞掉，否则群里的动作记录会缺一条。
+    key = "guard" if (guard.get("fills") or guard.get("exits")) else trigger
+    if not NOTIFIER.changed(key):
+        SCHEDULER["notify"] = {"ok": False, "skipped": "合并窗口内已推送一次"}
+        return
+    paper = paper_payload()
+    text = build_driver_message(
+        trigger=DRIVER_LABELS.get(trigger, trigger),
+        reason=reason,
+        ts_text=time.strftime("%m-%d %H:%M:%S", time.localtime()),
+        actions=list(result.get("actions") or []),
+        guard_fills=list(guard.get("fills") or []),
+        errors=list(result.get("errors") or []) + list(guard.get("errors") or []),
+        notes=list(result.get("notes") or []),
+        account=paper,
+        exit_actions=list(guard.get("exits") or []),
+    )
+    outcome = await asyncio.to_thread(NOTIFIER.send, text, key)
+    SCHEDULER["notify"] = outcome
+
+
+async def notify_tick(trigger: str, reason: str, result: dict[str, Any], guard: dict[str, Any]) -> None:
+    """每一拍都推的体检消息：把「模型这一拍判断了什么」原样发出去。"""
+    if not NOTIFIER.available():
+        return
+    audit = result.get("audit") or []
+    ok = sum(1 for a in audit if a.get("verdict") == "OK")
+    label = {"timer": "定时", "price": "异动", "guard": "风控"}.get(trigger, trigger)
+    lines = [
+        f"**体检 {time.strftime('%H:%M:%S')} · {ok}/{len(audit)} 合规**",
+        f"触发 {label} · {reason}",
+    ]
+    for a in audit:
+        tail = "" if a.get("verdict") == "OK" else f" — {a.get('reason')}"
+        lines.append(
+            "{} {} {} R{} {}%{}".format(
+                {"OK": "合规", "WATCH": "观察"}.get(a.get("verdict"), "违背"),
+                a.get("symbol"),
+                "多" if a.get("side") == "LONG" else "空",
+                a.get("rank") or "-",
+                a.get("size_pct"),
+                tail,
+            )
+        )
+    acts = result.get("actions") or []
+    lines.append("动作 " + ("无" if not acts else " · ".join(f"{x.get('action')} {x.get('symbol')}" for x in acts)))
+    if guard.get("fills"):
+        lines.append("保护价 " + " · ".join(f"{f.get('symbol')} {f.get('type')}" for f in guard["fills"]))
+    if guard.get("exits"):
+        exit_labels = {"TRAIL": "移损", "TRIM": "减半", "CLOSE": "清仓"}
+        lines.append("复核 " + " · ".join(
+            f"{exit_labels.get(x.get('action'), x.get('action'))} {x.get('symbol')}"
+            for x in guard["exits"]
+        ))
+    if result.get("errors"):
+        lines.append(f"错误 {len(result['errors'])} 条")
+    await asyncio.to_thread(NOTIFIER.send, "\n".join(lines), "audit")
+
+
+async def driver_tick() -> None:
+    """一拍驱动：采样 → 风控 → 仲裁 → 执行 → 通知。"""
+    now = time.time()
+    now_ms = int(now * 1000)
+    drive = _drive_cfg()
+    try:
+        client = await asyncio.to_thread(new_client)
+    except Exception as exc:
+        SCHEDULER["last"] = {
+            "ok": False, "blocked": f"读取 .env 失败：{type(exc).__name__}: {exc}",
+            "actions": [], "errors": [],
+        }
+        return
+
+    marks = await asyncio.to_thread(drv_marks, client)
+    # 1) 风控轨先跑：止损保护不该等再对齐预算，也不该被小时上限卡住。
+    #    同一拍里还会做持仓复核（保本移损 / 阶梯止盈 / 回吐兜底）。
+    guard = await asyncio.to_thread(guard_pass, client, marks)
+    if guard["fills"] or guard["exits"] or guard["errors"]:
+        publish({"type": "paper", "data": paper_payload()})
+
+    # 消息面：即使没有任何开仓候选也要判（否则仓位满员时几小时看不到一次），
+    # 只在方向翻转时推，顺带把结果缓存给下面的开仓分支复用。
+    await gate_watch()
+
+    # 整点保底：白名单每个标的强制判一次并落盘，随后回填已到期的 1h/4h/24h 真实收益。
+    # 与开仓路径解耦——这样「新闻到底准不准」不会因为没开仓而永远没样本。
+    hour = int(now // 3600)
+    if SCHEDULER.get("forecast_hour") != hour:
+        SCHEDULER["forecast_hour"] = hour
+        try:
+            fresh = await asyncio.to_thread(news_gate.forecast, _tradable_symbols(), _gate_cfg(), marks)
+            settled = await asyncio.to_thread(news_gate.settle, client)
+            SCHEDULER["forecast"] = {"ts_ms": now_ms, "fresh": len(fresh), **settled}
+        except Exception as exc:  # 保底轨失败不影响本拍的对齐与风控
+            SCHEDULER["forecast"] = {"ts_ms": now_ms, "error": f"{type(exc).__name__}: {exc}"}
+
+    # 每日复盘：北京时间 hour_bj 点结算前 24 小时 → 追加一行 CSV → 推「持仓复盘」群。
+    # 用「日期」而不是「过了 24 小时」判重，进程当天重启也不会重复推。
+    dcfg = _daily_cfg()
+    bj = time.localtime(now)
+    day_key = time.strftime("%Y-%m-%d", bj)
+    if (
+        dcfg.get("enabled")
+        and bj.tm_hour == int(dcfg.get("hour_bj") or 8)
+        and SCHEDULER.get("review_day") != day_key
+    ):
+        SCHEDULER["review_day"] = day_key
+        try:
+            SCHEDULER["review"] = await asyncio.to_thread(_run_daily_review, now_ms, dcfg)
+        except Exception as exc:
+            SCHEDULER["review"] = {"ts_ms": now_ms, "error": f"{type(exc).__name__}: {exc}"}
+
+    # 2) 仲裁：按注册顺序取第一个触发的传感器；价格异动优先于定时。
+    event: DriverEvent | None = None
+    starved = ""
+    if PAPER_AUTO_ENABLED:
+        ctx = {"now": now, "now_ms": now_ms, "marks": marks, "prev": SCHEDULER["_marks"], "drive": drive}
+        hour = int(now // 3600)
+        if SCHEDULER["hour"] != hour:
+            SCHEDULER["hour"] = hour
+            SCHEDULER["hour_count"] = 0
+        # 按注册顺序取第一个可用的事件。事件轨预算用尽不能直接 return，
+        # 否则异动把 12 次额度打满之后，定时轨会被一起饿死到下一个整点。
+        cap = int(drive["max_per_hour"])
+        for name, fn in DRIVERS.items():
+            candidate = fn(ctx)
+            if candidate is None:
+                continue
+            if name != "timer" and SCHEDULER["hour_count"] >= cap:
+                starved = f"{candidate.reason}（本小时已达 {cap} 次上限，跳过；定时轨继续）"
+                continue
+            event = candidate
+            break
+        SCHEDULER["_marks"] = marks
+        if starved:
+            SCHEDULER["last_reason"] = starved
+
+    if event is None:
+        # 风控/复核单独动作时也要推：止损离场与止盈落袋都该让人立刻知道。
+        if guard["fills"] or guard["exits"] or guard["errors"]:
+            await notify_driver(
+                trigger="guard",
+                reason=(
+                    f"仓内动作 {len(guard['fills']) + len(guard['exits'])} 笔"
+                    if guard["fills"] or guard["exits"] else "风控轨执行失败"
+                ),
+                result={"actions": [], "errors": []},
+                guard=guard,
+            )
+        return
+
+    # 定时轨不占小时预算：它本来就是幂等对齐，截面没变就不下单，
+    # 卡住它只会让「每分钟对齐一次」变成「每小时 12 次」。
+    if event.name != "timer":
+        SCHEDULER["hour_count"] += 1
+    SCHEDULER["last_trigger"] = event.name
+    SCHEDULER["last_reason"] = event.reason
+    # 3) 执行：唯一的对齐动作，幂等；风控正在观察的标的不回补。
+    result = await asyncio.to_thread(rebalance_paper, GUARD.active(), marks)
+    as_of = result.get("as_of_ms") or 0
+    if SCHEDULER["last_as_of"] and as_of and as_of == SCHEDULER["last_as_of"] and not result.get("actions"):
+        result = {**result, "skipped": "截面时点与目标一致，本次不动作", "actions": [], "errors": []}
+    # 用决策时刻而不是执行完成时刻：否则 60 秒要再加上本次执行耗时与 10 秒轮询粒度，
+    # 实际节拍会漂到 ~70 秒。
+    SCHEDULER["last_ms"] = now_ms
+    SCHEDULER["next_ms"] = now_ms + int(float((active_session().get("tick_s") or drive["tick_s"])) * 1000)
+    SCHEDULER["last_as_of"] = as_of or SCHEDULER["last_as_of"]
+    SCHEDULER["last"] = result
+    drv_log({
+        "ts_ms": SCHEDULER["last_ms"],
+        "trigger": event.name,
+        "reason": event.reason,
+        "actions": result.get("actions", []),
+        "blocked": result.get("blocked"),
+        "skipped": result.get("skipped"),
+        "as_of_ms": as_of,
+        "guard_fills": guard["fills"],
+        "exits": guard.get("exits") or [],
+        "audit": result.get("audit") or [],
+    })
+    if result.get("actions"):
+        publish({"type": "paper", "data": paper_payload()})
+    # 4) 通知：逐拍体检模式下一拍一条，否则只在真有动作时推
+    if _every_tick():
+        await notify_tick(event.name, event.reason, result, guard)
+    else:
+        await notify_driver(trigger=event.name, reason=event.reason, result=result, guard=guard)
+
+
+async def scheduler_loop() -> None:
+    """驱动循环：poll_s 一拍（默认 5 秒），拍内由 DRIVERS 决定要不要真算一次。
+
+    止损判定必须跟着采样走：60 秒一轮在暴跌里足够跌穿止损很深，滑点会明显放大。
+    重对齐仍由定时轨的 tick_s（默认 60 秒）控制，两者解耦。
+    """
+    while True:
+        try:
+            await driver_tick()
+            # 心跳挂在驱动拍上：独立协程一旦异常退出就再也没有「还活着」的消息，
+            # 而驱动拍本来就在跑，顺带检查到期最稳。
+            try:
+                if _heartbeat_due():
+                    await notify_heartbeat()
+            except Exception:
+                HEARTBEAT["errors"] += 1
+            # 实盘保护单巡检挂在同一个拍上：独立协程挂了不会有人发现，
+            # 而这一拍本来就在跑；间隔由 LIVE_WATCH_S 控制（5 分钟）。
+            try:
+                if _live_watch_due():
+                    await live_watch_tick()
+            except Exception as exc:
+                _LIVE_WATCH["ts_ms"] = int(time.time() * 1000)
+                _append_log(LIVE_WATCH_LOG, {
+                    "ts_ms": _LIVE_WATCH["ts_ms"], "source": "none",
+                    "items": [], "alerts": [], "recon": [],
+                    "errors": [{"symbol": "", "error": f"{type(exc).__name__}: {exc}"}],
+                    "error": f"{type(exc).__name__}: {exc}",
+                })
+            await asyncio.sleep(float(_drive_cfg().get("poll_s") or 5))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # 单次失败不打断驱动循环
+            msg = f"{type(exc).__name__}: {exc}"
+            SCHEDULER["last"] = {"ok": False, "blocked": msg, "actions": [], "errors": []}
+            # 静默死掉的驱动最难查：这里按分钟级节流把异常写进 drivers.jsonl，
+            # 否则风控还在跑、日志却停在几十分钟前，看起来像「模型不发消息」。
+            now_s = time.time()
+            if msg != SCHEDULER.get("_err_msg") or now_s - float(SCHEDULER.get("_err_at") or 0) >= 60:
+                SCHEDULER["_err_msg"] = msg
+                SCHEDULER["_err_at"] = now_s
+                drv_log({
+                    "ts_ms": int(now_s * 1000),
+                    "trigger": "error",
+                    "reason": msg,
+                    "actions": [],
+                    "blocked": msg,
+                    "errors": [{"action": "DRIVER", "error": msg}],
+                })
+            await asyncio.sleep(float(_drive_cfg().get("poll_s") or 5))
+
+
+@app.get("/api/live")
+def live_state() -> dict[str, Any]:
+    return live_payload()
+
+
+def _signal_row(symbol: str) -> dict[str, Any]:
+    """当前截面里该标的的那一行（含带符号的 sl_pct / tp_pct）；取不到返回空字典。
+
+    signal_cross_section() 自带 mtime 缓存，手工单这种低频调用不会重复读 92 个 parquet。
+    """
+    try:
+        signal = signal_cross_section()
+    except Exception:
+        return {}
+    want = symbol.upper()
+    for row in signal.get("rows") or []:
+        if str(row.get("symbol") or "").upper() == want:
+            return row
+    return {}
+
+
+def _protective_presence(client: BinanceFuturesClient, symbol: str) -> tuple[set[str], str]:
+    """该标的有哪些保护单：返回 (已有类型集合, 对账来源)。
+
+    交易所查得到就以交易所为准；查不到时退回本地 algo.jsonl，但只标记「本地有」，
+    不把「本地没记录」当成「交易所没挂单」——那条结论必须由交易所数据来下。
+    """
+    orders = open_algo_orders(client, symbol)
+    if orders is not None:
+        kinds: set[str] = set()
+        for order in orders:
+            if order.get("symbol") != symbol:
+                continue
+            kind_type = str(order.get("type") or "")
+            if "STOP" in kind_type:
+                kinds.add("SL")
+            elif "TAKE_PROFIT" in kind_type:
+                kinds.add("TP")
+        return kinds, "exchange"
+    kinds = {
+        str(rec.get("kind"))
+        for rec in algo_registry(LIVE_DIR).values()
+        if rec.get("symbol") == symbol and rec.get("status") == "NEW"
+    }
+    return kinds, "local"
+
+
+def _auto_protective(
+    client: BinanceFuturesClient,
+    symbol: str,
+    side: str,
+    entry: float,
+) -> dict[str, Any]:
+    """下单成功后自动补 SL(1.5×ATR) / TP(5×ATR)；已有同类条件单不重复挂。"""
+    out: dict[str, Any] = {"sl": None, "tp": None, "source": "exchange", "notes": [], "failed": []}
+    present, source = _protective_presence(client, symbol)
+    out["source"] = source
+    if source == "local":
+        out["notes"].append("交易所条件单查询失败，按本地 algo.jsonl 判断是否已挂")
+    row = _signal_row(symbol)
+    sl_pct = row.get("sl_pct")
+    tp_pct = row.get("tp_pct")
+    if sl_pct is None or tp_pct is None:
+        out["notes"].append("该标的没有当前 ATR（不在截面内），未自动挂保护单")
+        out["failed"].append("缺当前 ATR，止损/止盈都没有挂上")
+        return out
+    if "SL" in present:
+        out["notes"].append("已有止损条件单，未重复挂")
+    else:
+        try:
+            rec = _place_sl(client, symbol, side, entry, float(sl_pct))
+            out["sl"] = {"algo_id": rec.get("algo_id"), "trigger": rec.get("trigger")}
+        except TradeRejected as exc:
+            out["notes"].append(_short(f"止损挂单失败：{exc}"))
+            out["failed"].append(_short(f"止损挂单失败：{exc}"))
+    if "TP" in present:
+        out["notes"].append("已有止盈条件单，未重复挂")
+    else:
+        try:
+            rec = place_protective_tp(client, symbol, side, entry, float(tp_pct), log_dir=LIVE_DIR)
+            out["tp"] = {"algo_id": rec.get("algo_id"), "trigger": rec.get("trigger")}
+        except TradeRejected as exc:
+            out["notes"].append(_short(f"止盈挂单失败：{exc}"))
+            out["failed"].append(_short(f"止盈挂单失败：{exc}"))
+    return out
+
+
+def _live_order_message(
+    record: dict[str, Any],
+    gate: dict[str, Any],
+    protective: dict[str, Any],
+    live: dict[str, Any],
+) -> str:
+    """成交回执：成交事实 + 新闻闸门结论 + 保护单结果，三段都不省略。"""
+    acc = live.get("account") or {}
+    fill = record.get("fill") or {}
+    lines = [
+        f"**实盘成交 · {record.get('symbol')} {record.get('side')}**",
+        "",
+        f"· 数量 {record.get('quantity')} · 名义 {record.get('notional_usdt')} USDT · {record.get('status')}",
+        f"· 成交价 {_price_text(fill.get('price')) if fill else '—'}"
+        f"（标记价 {_price_text(record.get('mark_price'))}）",
+        f"· 账户权益 {acc.get('equity_usdt')} · 可用 {acc.get('available_usdt')} USDT",
+    ]
+    score = gate.get("score")
+    if score is None:
+        lines.append(f"**消息面**：{gate.get('reason') or '无判断'}（未拦截，人工决定）")
+    else:
+        verdict = "逆势" if gate.get("opposed") else "顺向"
+        lines.append(
+            f"**消息面**：{verdict} {float(score):+.2f}"
+            f" · 置信 {gate.get('confidence') if gate.get('confidence') is not None else '—'}"
+            f" · 样本 {gate.get('items') or 0} 条"
+        )
+        if gate.get("reason"):
+            lines.append(f"  {gate['reason']}")
+    if protective:
+        parts: list[str] = []
+        for key, label in (("sl", "止损"), ("tp", "止盈")):
+            got = protective.get(key) or {}
+            if got:
+                parts.append(f"{label} @ {_price_text(got.get('trigger'))}")
+        if parts:
+            lines.append("**保护单**：" + " · ".join(parts))
+        for note in protective.get("notes") or []:
+            lines.append(f"· {note}")
+    return "\n".join(lines)
+
+
+def _price_text(value: Any) -> str:
+    try:
+        return f"{float(value):.10g}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _short(text: Any, limit: int = 120) -> str:
+    """告警文案落盘/上屏前截断：交易所 msg 偶尔很长，会把右侧面板撑爆。"""
+    out = str(text or "")
+    return out if len(out) <= limit else out[:limit] + "…"
+
+
+def _delayed_live_card(seconds: float) -> None:
+    """成交后 2 秒补一次卡片：此时交易所持仓已刷新，卡片上的浮盈不是下单前那一帧。"""
+    time.sleep(max(0.0, seconds))
+    try:
+        push_live_card()
+    except Exception:
+        pass
+
+
+@app.post("/api/live/order")
+def live_order(body: LiveOrderBody) -> dict[str, Any]:
+    symbol = body.symbol.strip().upper()
+    side = body.side.strip().upper()
+    try:
+        client = new_client()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"实盘下单失败：{type(exc).__name__}: {exc}") from exc
+
+    # 消息面先判：结论随单一起落 orders.jsonl，事后能回答「这笔为什么逆势开」。
+    # 实盘是人工决策，闸门只记录、不拦截。
+    row = _signal_row(symbol)
+    try:
+        ctx = {
+            "price": client.mark_price(symbol),
+            "atr_pct": row.get("atr_pct"),
+            "rank": row.get("rank"),
+        }
+    except Exception:
+        ctx = {"atr_pct": row.get("atr_pct"), "rank": row.get("rank")}
+    try:
+        gate = news_gate.assess(symbol, side, ctx, _gate_cfg())
+    except Exception as exc:
+        gate = {
+            "symbol": symbol, "side": side, "score": None, "confidence": None,
+            "reason": f"闸门调用失败：{type(exc).__name__}: {exc}", "opposed": False,
+            "action": "", "items": 0, "ts_ms": int(time.time() * 1000), "cached": False,
+        }
+
+    try:
+        record = _live_broker(client).place_market_order(
+            symbol, side, body.quantity, body.confirm, body.reduce_only, gate=gate,
+        )
+    except TradeRejected as exc:
+        # 拒单必须进「仓位异动」：只回浏览器的话，人不在页面上就完全不知道单没下出去
+        _push_live_failure("实盘下单被拒", symbol, side, str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"实盘下单失败：{type(exc).__name__}: {exc}") from exc
+
+    live = live_payload()
+    # 减仓单不动保护单：closePosition 的条件单在仓位归零后自然失效，
+    # 这时候补挂只会留下两张空单。只有下单后确实存在同向持仓才补。
+    protective: dict[str, Any] = {}
+    want_side = "LONG" if side == "BUY" else "SHORT"
+    held = next(
+        (p for p in (live.get("positions") or [])
+         if str(p.get("symbol")) == symbol and p.get("side") == want_side),
+        None,
+    )
+    if body.reduce_only:
+        protective = {}
+    elif held is None:
+        protective = {"notes": ["下单后该标的不存在同向持仓（可能是平仓单），未挂保护单"]}
+    else:
+        entry = (record.get("fill") or {}).get("price") or record.get("mark_price")
+        try:
+            protective = _auto_protective(client, symbol, side, float(entry))
+        except Exception as exc:
+            protective = {"notes": [f"自动保护单失败：{type(exc).__name__}: {exc}"]}
+
+    publish({"type": "live", "data": live})
+    if protective.get("failed"):
+        _push_live_failure("保护单未全部挂上", symbol, side, "；".join(protective["failed"]))
+    # 实盘是手工单，没有任何驱动会替它发消息；不在这里推，群里就永远看不到成交
+    try:
+        NOTIFIER.send(_live_order_message(record, gate, protective, live), "live_order", _live_event_chat())
+    except Exception:
+        pass
+    threading.Thread(target=_delayed_live_card, args=(2.0,), daemon=True).start()
+    return {"ok": True, "order": record, "gate": gate, "protective": protective, "live": live}
+
+
+# ---------------------------------------------------------------- 实盘巡检与卡片
+# 实盘是手工开仓，但保护单不能靠手工维持：这里每 5 分钟核对一次「每笔持仓是否仍有
+# 对应的 SL/TP 条件单」，缺失就以交易所数据为准补挂并告警；顺带对账本地成交流水
+# 与交易所持仓，数量/方向不一致也告警（B3/B4）。
+
+
+def _protective_state(
+    symbol: str,
+    kind: str,
+    close_side: str,
+    orders: list[dict[str, Any]] | None,
+    local: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """某标的一类保护单是否存在。
+
+    present=True/False 是「确定有 / 确定没有」；present=None 是「交易所查不到、
+    本地也没登记」——不知道不能当成没有，否则会误补第二张止损单。
+    """
+    want = "STOP_MARKET" if kind == "SL" else "TAKE_PROFIT_MARKET"
+    if orders is not None:
+        for order in orders:
+            if order.get("symbol") != symbol:
+                continue
+            if want not in str(order.get("type") or ""):
+                continue
+            if order.get("side") not in ("", close_side):
+                continue
+            return {"present": True, "trigger": order.get("trigger"), "algo_id": order.get("algo_id"), "source": "exchange"}
+        return {"present": False, "trigger": None, "algo_id": "", "source": "exchange"}
+    for algo_id, rec in local.items():
+        if rec.get("symbol") != symbol or str(rec.get("kind")) != kind:
+            continue
+        if rec.get("status") != "NEW" or rec.get("close_side") not in (None, close_side):
+            continue
+        return {"present": True, "trigger": rec.get("trigger"), "algo_id": algo_id, "source": "local"}
+    return {
+        "present": None, "trigger": None, "algo_id": "", "source": "local",
+        "reason": "交易所条件单查询失败（/fapi/v1/openAlgoOrders），本地无登记",
+    }
+
+
+def _reconcile(positions: list[dict[str, Any]], local_net: dict[str, float]) -> list[dict[str, Any]]:
+    """本地成交流水推出的净持仓 vs 交易所持仓；本地完全没有该标的记录时不判定。"""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for pos in positions:
+        symbol = str(pos.get("symbol") or "")
+        seen.add(symbol)
+        local = local_net.get(symbol)
+        if local is None:
+            continue  # 手工/更早的仓位不在本账本里，无从对账
+        qty = float(pos.get("qty") or 0) * (1 if pos.get("side") == "LONG" else -1)
+        if (local > 0) != (qty > 0) or abs(local - qty) > 1e-8:
+            out.append({"symbol": symbol, "local": round(local, 8), "exchange": round(qty, 8)})
+    for symbol, local in local_net.items():
+        if symbol not in seen:
+            out.append({"symbol": symbol, "local": round(local, 8), "exchange": 0.0})
+    return out
+
+
+def live_watch() -> dict[str, Any]:
+    """保护单巡检 + 持仓对账；结果追加到 data/live/watch.jsonl，异常只落盘不抛。"""
+    now_ms = int(time.time() * 1000)
+    result: dict[str, Any] = {
+        "ts_ms": now_ms, "source": "exchange", "items": [], "alerts": [],
+        "recon": [], "errors": [],
+    }
+    try:
+        client = new_client()
+    except Exception as exc:
+        result.update({"error": f"{type(exc).__name__}: {exc}", "source": "none"})
+        _append_log(LIVE_WATCH_LOG, result)
+        return result
+    if not (client.cfg.api_key and client.cfg.api_secret):
+        result.update({"error": "未配置密钥", "source": "none"})
+        _append_log(LIVE_WATCH_LOG, result)
+        return result
+
+    acct = live_account(client, ttl_s=0.0)  # 巡检要最新持仓，不吃大屏那 10 秒缓存
+    if acct.get("error"):
+        result.update({"error": acct["error"]})
+        _append_log(LIVE_WATCH_LOG, result)
+        return result
+    positions = acct.get("positions") or []
+    orders = open_algo_orders(client)
+    if orders is None:
+        result["source"] = "local"
+    # 通道锁着时只核对与告警，不发任何交易类请求（保护单也算交易请求）
+    broker = _live_broker(client)
+    can_place = broker.enabled()
+    local = algo_registry(LIVE_DIR)
+    previous = live_watch_state()
+    prev_items = {str(i.get("symbol")): i for i in (previous.get("items") or [])}
+    prev_recon = {f"{r.get('symbol')}:{r.get('local')}:{r.get('exchange')}" for r in (previous.get("recon") or [])}
+
+    for pos in positions:
+        symbol = str(pos.get("symbol") or "")
+        side = "BUY" if pos.get("side") == "LONG" else "SELL"
+        close_side = "SELL" if side == "BUY" else "BUY"
+        entry = float(pos.get("entry_price") or 0)
+        item: dict[str, Any] = {
+            "symbol": symbol, "side": pos.get("side"), "qty": pos.get("qty"),
+            "entry": entry, "mark": pos.get("mark_price"), "sl": {}, "tp": {},
+        }
+        for kind in ("SL", "TP"):
+            state = _protective_state(symbol, kind, close_side, orders, local)
+            cur = state.get("present")
+            if cur is False and orders is not None and can_place:
+                # 只有「交易所确认没有」才补挂；查不到就只告警，避免挂出重复止损单
+                row = _signal_row(symbol)
+                pct = row.get("sl_pct") if kind == "SL" else row.get("tp_pct")
+                if pct is None:
+                    state["action"] = "无法补挂：缺当前 ATR"
+                else:
+                    try:
+                        if kind == "SL":
+                            rec = _place_sl(client, symbol, side, entry, float(pct))
+                        else:
+                            rec = place_protective_tp(client, symbol, side, entry, float(pct), log_dir=LIVE_DIR)
+                        state["action"] = f"已补挂 @ {_price_text(rec.get('trigger'))}"
+                        state.update({"present": True, "algo_id": rec.get("algo_id"), "trigger": rec.get("trigger")})
+                    except TradeRejected as exc:
+                        state["action"] = _short(f"补挂失败：{exc}")
+            elif cur is False and not can_place:
+                state["action"] = "通道未开闸，未补挂"
+            prev_item = prev_items.get(symbol)
+            prev_state = (prev_item or {}).get("sl" if kind == "SL" else "tp") or {}
+            # 只在「有→无 / 无→未知 / 新持仓」时告警：同一状态每 5 分钟重复推就是噪音
+            if cur is not True and (prev_item is None or prev_state.get("present") is not cur):
+                result["alerts"].append({
+                    "ts_ms": now_ms, "symbol": symbol, "kind": kind,
+                    "message": f"{'止损' if kind == 'SL' else '止盈'}{'缺失' if cur is False else '无法核对'}",
+                })
+            item["sl" if kind == "SL" else "tp"] = state
+        result["items"].append(item)
+
+    local_net = expected_positions(LIVE_DIR)
+    result["recon"] = _reconcile(positions, local_net)
+    # 手工开的仓没有本地成交流水，对账无从谈起；把这个状态说清楚，
+    # 否则「对账一致」会被误读成「交易所持仓已被核对过」。
+    result["recon_checked"] = sum(1 for p in positions if str(p.get("symbol")) in local_net)
+    if orders is None:
+        result["errors"].append({"symbol": "", "error": "openAlgoOrders 查询失败，已退回本地 algo.jsonl"})
+
+    # 成交回报：持仓里的标的 + 上一拍还持有的标的（这一拍可能刚被止损扫掉）+ 挂过条件单的标的
+    scope = {str(p.get("symbol")) for p in positions if p.get("symbol")}
+    scope |= {str(s) for s in prev_items if s}
+    scope |= {str(rec.get("symbol")) for rec in local.values() if rec.get("symbol")}
+    try:
+        fresh_trades = _live_trade_scan(client, scope, local)
+    except Exception as exc:
+        fresh_trades = []
+        result["errors"].append({"symbol": "", "error": f"成交扫描失败：{type(exc).__name__}"})
+    result["trades"] = len(fresh_trades)
+    if fresh_trades and NOTIFIER.available():
+        NOTIFIER.send(_live_trade_message(fresh_trades), "live_trade", _live_event_chat())
+
+    _live_funding_scan(client)
+
+    try:
+        result["breakeven"] = _breakeven_tick(client, positions, orders, can_place)
+    except Exception as exc:
+        result["breakeven"] = []
+        result["errors"].append({"symbol": "", "error": f"保本止损失败：{_short(exchange_error(exc))}"})
+    for action in result["breakeven"]:
+        if action.get("status") == "OK" and NOTIFIER.available():
+            NOTIFIER.send(
+                "\n".join([
+                    f"**保本止损已上移 · {action.get('symbol')}**",
+                    f"· 浮盈 {action.get('r_multiple')}R，止损抬到 {action.get('trigger')}",
+                    "· 之后回到开仓价即离场，不再亏本金",
+                ]),
+                "live_breakeven", _live_event_chat(),
+            )
+
+    risk = _live_risk_items(acct, positions, result["items"], broker.state().get("today") or {}, _live_risk_cfg())
+    result["risk"] = risk
+    _live_risk_push(risk)
+
+    _append_log(LIVE_WATCH_LOG, result)
+
+    fresh_recon = [r for r in result["recon"] if f"{r.get('symbol')}:{r.get('local')}:{r.get('exchange')}" not in prev_recon]
+    prev_errors = {str(e.get("error")) for e in (previous.get("errors") or [])}
+    fresh_errors = [e for e in result["errors"] if str(e.get("error")) not in prev_errors]
+    if (result["alerts"] or fresh_recon or fresh_errors) and NOTIFIER.available():
+        text = build_live_watch_message({**result, "recon": fresh_recon, "errors": fresh_errors})
+        if fresh_recon and not result["alerts"]:
+            text += "\n注：本地流水看不到手工平仓；手工单导致的不一致核对后忽略即可。"
+        if NOTIFIER.changed("live_watch", time.time()):
+            NOTIFIER.send(text, "live_watch")
+    return result
+
+
+def _live_watch_due() -> bool:
+    return int(time.time() * 1000) - int(_LIVE_WATCH["ts_ms"]) >= LIVE_WATCH_S * 1000
+
+
+def _read_jsonl_path(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(rec, dict):
+            rows.append(rec)
+    return rows
+
+
+def _live_event_chat() -> str:
+    """「仓位异动」群：成交回报、保护单失败、风控告警都走这里，不进「仓位详情」。"""
+    return str(_notify_cfg().get("chat_id") or "").strip()
+
+
+def _push_live_failure(title: str, symbol: str, side: str, detail: str) -> None:
+    if not NOTIFIER.available():
+        return
+    text = f"**{title}**\n· {symbol} {side}\n· {_short(detail, 200)}"
+    NOTIFIER.send(text, f"live_fail:{title}", _live_event_chat())
+
+
+def _cfg_num(cfg: dict[str, Any], key: str, default: float) -> float:
+    """数值配置：显式写 0 要当 0（关掉冷却/阈值），只有缺省或写错才用默认值。"""
+    value = cfg.get(key)
+    try:
+        return float(default if value is None else value)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _live_risk_cfg() -> dict[str, Any]:
+    cfg = load_config().get("live_risk") or {}
+    try:
+        quota = [float(x) for x in (cfg.get("quota_alert_pct") or [60, 90])]
+    except (TypeError, ValueError):
+        quota = [60.0, 90.0]
+    return {
+        "enabled": bool(cfg.get("enabled", True)),
+        "position_loss_pct": _cfg_num(cfg, "position_loss_pct", 10.0),
+        "liq_distance_mult": _cfg_num(cfg, "liq_distance_mult", 2.0),
+        "drawdown_pct": _cfg_num(cfg, "drawdown_pct", 8.0),
+        "quota_alert_pct": quota,
+        "cooldown_s": _cfg_num(cfg, "cooldown_s", 3600.0),
+        "pnl_alert_usdt": _cfg_num(cfg, "pnl_alert_usdt", 1.0),
+        "pnl_cooldown_s": _cfg_num(cfg, "pnl_cooldown_s", 900.0),
+    }
+
+
+def _trade_source(trade: dict[str, Any], local: dict[str, dict[str, Any]]) -> str:
+    """这笔平仓是谁触发的：本地登记过同向平仓条件单就算 SL/TP，否则只敢说「手工/其他」。"""
+    for rec in local.values():
+        if rec.get("symbol") != trade.get("symbol"):
+            continue
+        if rec.get("status") != "NEW" or rec.get("close_side") != trade.get("side"):
+            continue
+        if str(rec.get("kind")) in ("SL", "TP"):
+            return str(rec.get("kind"))
+    return "manual"
+
+
+def _live_trade_scan(
+    client: BinanceFuturesClient,
+    symbols: set[str],
+    local: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """扫交易所成交（含条件单触发）。首次运行只播种不推送，避免部署当下补发一堆旧成交。"""
+    path = live_trades_path(LIVE_DIR)
+    seeding = not path.exists()
+    seen = {str(r.get("id")) for r in _read_jsonl_path(path)}
+    own = {
+        str(r.get("order_id"))
+        for r in _read_jsonl_path(LIVE_DIR / "fills.jsonl")
+        if r.get("order_id") is not None
+    }
+    since = int(time.time() * 1000) - LIVE_TRADE_LOOKBACK_MS
+    fresh: list[dict[str, Any]] = []
+    for symbol in sorted(symbols):
+        try:
+            trades = recent_user_trades(client, symbol, since)
+        except Exception:
+            continue  # 单个标的查询失败不影响其他标的
+        for trade in trades:
+            tid = str(trade.get("id") or "")
+            if not tid or tid in seen:
+                continue
+            seen.add(tid)
+            if str(trade.get("order_id")) in own:
+                _append_log(path, {**trade, "source": "own", "notified": False})
+                continue
+            source = _trade_source(trade, local)
+            _append_log(path, {**trade, "source": source, "notified": not seeding})
+            if seeding:
+                continue
+            if source in ("SL", "TP") or abs(float(trade.get("realized") or 0)) > 1e-9:
+                fresh.append({**trade, "source": source})
+    return fresh
+
+
+def _live_trade_message(trades: list[dict[str, Any]]) -> str:
+    labels = {"SL": "止损触发", "TP": "止盈触发", "manual": "手工/其他平仓"}
+    lines = ["**实盘成交回报**"]
+    for t in trades:
+        lines.append(
+            f"· {t.get('symbol')} {labels.get(str(t.get('source')), '成交')} {t.get('side')} "
+            f"{float(t.get('qty') or 0):g} @ {float(t.get('price') or 0):g}\n"
+            f"  实现 {float(t.get('realized') or 0):+.4f} · 手续费 {float(t.get('commission') or 0):.4f} USDT"
+        )
+    return "\n".join(lines)
+
+
+def _pnl_alert(live: dict[str, Any], cfg: dict[str, Any]) -> str | None:
+    """合计浮盈较上次提醒变化 ≥ 阈值才出一条；持仓集合变了只重置基准，不提醒。"""
+    threshold = float(cfg.get("pnl_alert_usdt") or 0.0)
+    if threshold <= 0:
+        return None
+    positions = live.get("positions") or []
+    signature = tuple(sorted(str(p.get("symbol")) for p in positions))
+    total = sum(float(p.get("unrealized_usdt") or 0) for p in positions)
+    state = _LIVE_PNL_STATE
+    now = time.time()
+    if signature != state["signature"]:
+        state.update({"signature": signature, "last": total, "ts": now})
+        return None
+    if state["last"] is None:
+        state.update({"last": total, "ts": now})
+        return None
+    delta = total - float(state["last"])
+    if abs(delta) < threshold:
+        return None
+    if now - float(state["ts"]) < _cfg_num(cfg, "pnl_cooldown_s", 900.0):
+        return None
+    state.update({"last": total, "ts": now})
+    lines = [f"**实盘浮盈变化 {delta:+.2f} USDT**", f"合计 {total:+.2f} USDT · 阈值 {threshold:g}"]
+    for pos in positions[:5]:
+        lines.append(f"· {pos.get('symbol')} {float(pos.get('unrealized_usdt') or 0):+.2f}")
+    return "\n".join(lines)
+
+
+def _live_pnl_watch(live: dict[str, Any]) -> None:
+    text = _pnl_alert(live, _live_risk_cfg())
+    if text and NOTIFIER.available():
+        NOTIFIER.send(text, "live_pnl", _live_event_chat())
+
+
+def _live_funding_scan(client: BinanceFuturesClient) -> None:
+    """资金费到账（每 8 小时一次）：首次播种，之后只推新增，避免重启补发历史。"""
+    now_ms = int(time.time() * 1000)
+    if now_ms - int(_LIVE_FUNDING["ts_ms"]) < LIVE_FUNDING_SCAN_S * 1000:
+        return
+    _LIVE_FUNDING["ts_ms"] = now_ms
+    path = live_funding_path(LIVE_DIR)
+    seeding = not path.exists()
+    seen = {str(r.get("id")) for r in _read_jsonl_path(path)}
+    try:
+        rows = recent_funding(client, now_ms - LIVE_FUNDING_LOOKBACK_MS)
+    except Exception:
+        return
+    fresh: list[dict[str, Any]] = []
+    for row in rows:
+        rid = str(row.get("id") or "")
+        if not rid or rid in seen:
+            continue
+        seen.add(rid)
+        _append_log(path, {**row, "notified": not seeding})
+        if not seeding and abs(float(row.get("income") or 0)) > 0:
+            fresh.append(row)
+    if fresh and NOTIFIER.available():
+        lines = ["**资金费到账**"]
+        for row in fresh:
+            lines.append(
+                f"· {row.get('symbol') or '—'} {float(row.get('income') or 0):+.4f} {row.get('asset') or 'USDT'}"
+            )
+        NOTIFIER.send("\n".join(lines), "live_funding", _live_event_chat())
+
+
+def _live_risk_items(
+    account: dict[str, Any],
+    positions: list[dict[str, Any]],
+    watch_items: list[dict[str, Any]],
+    today: dict[str, Any],
+    cfg: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """浮亏 / 强平距离 / 权益回撤 / 当日额度四项阈值检查；每项各有冷却，不刷屏。"""
+    if not cfg.get("enabled"):
+        return []
+    now_s = time.time()
+    items: list[dict[str, Any]] = []
+
+    def due(key: str) -> bool:
+        if now_s - float(_LIVE_RISK_SENT.get(key, 0.0)) < float(cfg["cooldown_s"]):
+            return False
+        _LIVE_RISK_SENT[key] = now_s
+        return True
+
+    by_symbol = {str(i.get("symbol")): i for i in watch_items}
+    for pos in positions:
+        symbol = str(pos.get("symbol") or "")
+        mark = float(pos.get("mark_price") or 0)
+        notional = abs(float(pos.get("qty") or 0)) * mark
+        pnl = float(pos.get("unrealized_usdt") or 0)
+        if notional > 0 and pnl <= -notional * float(cfg["position_loss_pct"]) / 100:
+            if due(f"loss:{symbol}"):
+                items.append({"key": "loss", "text": f"{symbol} 浮亏 {pnl:+.2f} USDT（名义的 {pnl / notional * 100:.1f}%）"})
+        liq = pos.get("liq_price")
+        sl = ((by_symbol.get(symbol) or {}).get("sl") or {}).get("trigger")
+        if mark > 0 and liq and sl:
+            liq_dist = abs(mark - float(liq)) / mark
+            sl_dist = abs(mark - float(sl)) / mark
+            if sl_dist > 0 and liq_dist < sl_dist * float(cfg["liq_distance_mult"]):
+                if due(f"liq:{symbol}"):
+                    items.append({
+                        "key": "liq",
+                        "text": (
+                            f"{symbol} 强平距离 {liq_dist * 100:.2f}% < "
+                            f"{float(cfg['liq_distance_mult']):.1f}× 止损距离 {sl_dist * 100:.2f}%"
+                        ),
+                    })
+
+    equity = float(account.get("equity_usdt") or 0)
+    curve = live_equity_curve(288)
+    if equity > 0 and curve:
+        peak = max(float(r.get("equity_usdt") or 0) for r in curve)
+        if peak > 0 and (peak - equity) / peak * 100 >= float(cfg["drawdown_pct"]):
+            if due("drawdown"):
+                items.append({
+                    "key": "drawdown",
+                    "text": f"权益回撤 {(peak - equity) / peak * 100:.2f}%（当前 {equity:.2f} / 24h 峰值 {peak:.2f} USDT）",
+                })
+
+    used = float(today.get("open_margin_usdt") or 0)
+    daily_cap = float(_live_limits()["max_daily_margin"])
+    if daily_cap > 0:
+        pct = used / daily_cap * 100
+        for threshold in cfg["quota_alert_pct"]:
+            # 额度是一次性跨线提醒：按 UTC 日期定 key，当天只提一次
+            key = f"quota:{today.get('date_utc')}:{threshold:g}"
+            if pct >= threshold and key not in _LIVE_RISK_SENT:
+                _LIVE_RISK_SENT[key] = now_s
+                items.append({
+                    "key": "quota",
+                    "text": f"当前占用保证金 {pct:.0f}%（{used:.2f} / {daily_cap:g} USDT）",
+                })
+    return items
+
+
+def _live_risk_push(items: list[dict[str, Any]]) -> None:
+    if not items or not NOTIFIER.available():
+        return
+    lines = ["**实盘风险提醒**"] + [f"· {i['text']}" for i in items]
+    NOTIFIER.send("\n".join(lines), "live_risk", _live_event_chat())
+
+
+def _position_margin(client: BinanceFuturesClient, pos: dict[str, Any]) -> float:
+    """该笔已占用的保证金：名义 ÷ 交易所杠杆。"""
+    lev = float(leverage_map(client).get(str(pos.get("symbol"))) or 1.0)
+    return abs(float(pos.get("qty") or 0)) * float(pos.get("mark_price") or 0) / max(lev, 1.0)
+
+
+_LIVE_HELD_SNAP: dict[str, str] = {}  # 上一拍看到的持仓（标的 → 方向）
+_LIVE_EXIT_TS: dict[str, int] = {}    # 标的 → 观察到平仓的时刻（毫秒）
+
+
+def _note_exits(held: dict[str, str]) -> None:
+    """记录「上一拍还在、这一拍没了」的标的，用于平仓后的重开冷却。
+
+    持仓每拍从交易所重建，平掉就能立刻再开；但止损离场后在同一个小时内马上重开，
+    等于把一次 1R 亏损变成一天里连续几次 1R。冷却拦的是这个，不是拦机会本身。
+    """
+    now_ms = int(time.time() * 1000)
+    for symbol in list(_LIVE_HELD_SNAP):
+        if symbol not in held:
+            _LIVE_EXIT_TS[symbol] = now_ms
+            _LIVE_HELD_SNAP.pop(symbol, None)
+    _LIVE_HELD_SNAP.update(held)
+
+
+def _reopen_blocked(symbol: str, cooldown_s: float) -> int:
+    """平仓冷却剩余秒数；0 表示可以开。"""
+    if cooldown_s <= 0:
+        return 0
+    exit_ms = _LIVE_EXIT_TS.get(symbol)
+    if not exit_ms:
+        return 0
+    left = cooldown_s - (time.time() * 1000 - exit_ms) / 1000
+    return int(max(0.0, left))
+
+
+def live_auto_tick() -> dict[str, Any]:
+    """模型自动开仓一拍：按截面目标、90% 保证金预算、单笔/日额度开市价单并补挂 SL/TP。
+
+    默认受三重约束：config.live_limits.auto_open、.env 的 LIVE_TRADING_ENABLED、
+    以及单笔/同时占用保证金上限。任何一步失败只告警，不重试、不回滚已有仓位。
+    """
+    lim = _live_limits()
+    result: dict[str, Any] = {"ts_ms": int(time.time() * 1000), "placed": [], "skipped": "", "errors": []}
+    _LIVE_AUTO["ts_ms"] = result["ts_ms"]
+    if not lim["auto_open"]:
+        result["skipped"] = "auto_open 关闭"
+        return result
+    try:
+        client = new_client()
+    except Exception as exc:
+        result["skipped"] = f"无密钥：{type(exc).__name__}"
+        return result
+    broker = _live_broker(client)
+    if not broker.enabled():
+        result["skipped"] = "LIVE_TRADING_ENABLED 未开闸"
+        return result
+
+    acct = live_account(client, ttl_s=0)
+    positions = acct.get("positions") or []
+    max_positions = int(lim["max_positions"])
+    held = {str(p.get("symbol")): ("BUY" if p.get("side") == "LONG" else "SELL") for p in positions}
+    _note_exits(held)
+    if len(held) > max_positions:
+        result["skipped"] = f"已持有 {len(held)}/{max_positions} 个标的"
+        return result
+
+    try:
+        targets = signal_targets(signal_cross_section(), held)
+    except Exception as exc:
+        result["errors"].append(f"截面读取失败：{type(exc).__name__}")
+        return result
+    if not targets:
+        result["skipped"] = "截面没有落在目标侧的白名单标的"
+        return result
+
+    wallet = float(acct.get("wallet_usdt") or 0)  # 只用 U 本位合约钱包里的钱，不含浮盈
+    if wallet <= 0:
+        result["skipped"] = "钱包余额为 0"
+        return result
+    held_margin = {str(p.get("symbol")): _position_margin(client, p) for p in positions}
+    committed = sum(held_margin.values())
+    target_margin = wallet * float(lim["margin_target_pct"])
+    target_each = target_margin / max(1, max_positions)
+    free = max(0.0, target_margin - committed)
+    # 日额度按「当前占用」判：平仓即释放，止损/保本离场后当天仍能再开
+    daily_left = max(0.0, float(lim["max_daily_margin"]) - committed)
+    if free <= 0.05 or daily_left <= 0:
+        result["skipped"] = (
+            f"保证金预算已用尽（占用 {committed:.2f} / 目标 {target_margin:.2f}，"
+            f"日上限余 {daily_left:.2f}）"
+        )
+        return result
+
+    for target in targets:
+        symbol = str(target.get("symbol") or "")
+        side = str(target.get("side") or "")
+        if not symbol or side not in ("BUY", "SELL"):
+            continue
+        if symbol in held and held[symbol] != side:
+            continue  # 信号已翻向，不能顺势加仓
+        if symbol not in held and len(held) >= max_positions:
+            continue
+        # 加仓：补到「目标保证金 / 满仓数」为止，而不是新开一仓
+        deficit = target_each - held_margin.get(symbol, 0.0)
+        if deficit <= 0.05:
+            continue
+        if symbol not in held:
+            left = _reopen_blocked(symbol, float(lim["reopen_cooldown_s"]))
+            if left > 0:
+                result["skipped"] = f"{symbol} 平仓冷却中（剩 {left}s）"
+                continue
+        try:
+            mark = client.mark_price(symbol)
+            lev = min(broker.leverage(symbol), float(lim["max_leverage"]))
+            budget = min(float(lim["max_order_margin"]), deficit, free, daily_left)
+            if budget <= 0.05:
+                continue
+            ctx = {"price": mark, "atr_pct": target.get("atr_pct"), "rank": target.get("rank")}
+            try:
+                gate = news_gate.assess(symbol, side, ctx, _gate_cfg())
+            except Exception:
+                gate = {"action": "", "score": None, "reason": "闸门调用失败", "opposed": False, "items": 0}
+            if str(gate.get("action") or "") == "block":
+                result["skipped"] = f"{symbol} 被新闻闸门拦截"
+                continue
+            if str(gate.get("action") or "") == "half":
+                budget *= 0.5
+            qty = floor_qty(client, symbol, budget * lev / mark if mark else 0)
+            need = symbol_min_notional(client, symbol)
+            if qty * mark < need:
+                min_qty = ceil_qty(client, symbol, need / mark) if mark else 0
+                need_margin = min_qty * mark / max(lev, 1.0)
+                result["skipped"] = (
+                    f"{symbol} 最小一手 {min_qty:g} = {min_qty * mark:.2f} USDT 名义，"
+                    f"占 {need_margin:.2f} 保证金，超出本次预算 {budget:.2f}"
+                )
+                continue
+            # 兜底：取整后名义仍可能超单笔上限（步长粗的标的），这里再卡一次
+            if qty * mark / max(lev, 1.0) > float(lim["max_order_margin"]) + 1e-9:
+                result["skipped"] = f"{symbol} 一个最小步长就超过单笔保证金上限 {lim['max_order_margin']} USDT"
+                continue
+            record = broker.place_market_order(
+                symbol, side, qty, f"{symbol}:{side}", gate=gate, origin="auto", leverage=lev,
+            )
+            filled = float(record.get("avg_price") or record.get("mark_price") or mark)
+            added = symbol in held
+            protective = _auto_protective(client, symbol, side, filled)
+            result["placed"].append({
+                "symbol": symbol, "side": side, "qty": qty, "added": added,
+                "margin_usdt": record.get("margin_usdt"), "protection": protective,
+            })
+            spent = float(record.get("margin_usdt") or budget)
+            free -= spent
+            daily_left -= spent
+            held_margin[symbol] = held_margin.get(symbol, 0.0) + spent
+            if symbol not in held:
+                held[symbol] = side
+            _LIVE_HELD_SNAP[symbol] = side  # 自己开的仓也要记进快照，否则平仓那拍认不出来
+            if NOTIFIER.available():
+                NOTIFIER.send(
+                    "\n".join([
+                        "**模型自动开仓**" if not added else "**模型自动加仓**",
+                        f"· {symbol} {side} {qty:g} @ {filled:g}",
+                        f"· 保证金 {record.get('margin_usdt')} USDT · 杠杆 {lev:g}× · 名义 {record.get('notional_usdt')}",
+                        f"· 该标的累计保证金 {held_margin[symbol]:.2f} / 目标 {target_each:.2f}",
+                        f"· 新闻面 {gate.get('score')} / {gate.get('reason') or '无'}",
+                        f"· 保护单 {'SL ' + str((protective.get('sl') or {}).get('trigger')) if protective.get('sl') else 'SL 未挂'}"
+                        f" / {'TP ' + str((protective.get('tp') or {}).get('trigger')) if protective.get('tp') else 'TP 未挂'}",
+                    ]),
+                    "live_auto", _live_event_chat(),
+                )
+        except TradeRejected as exc:
+            result["errors"].append(f"{symbol} 拒单：{exc}")
+        except Exception as exc:
+            result["errors"].append(f"{symbol} 失败：{type(exc).__name__}: {_short(str(exc), 120)}")
+    _append_log(LIVE_AUTO_LOG, result)
+    return result
+
+
+def _live_auto_due() -> bool:
+    gap = float(_live_limits()["auto_interval_s"]) * 1000
+    return int(time.time() * 1000) - int(_LIVE_AUTO["ts_ms"]) >= gap
+
+
+async def live_auto_loop() -> None:
+    while True:
+        await asyncio.sleep(20)
+        try:
+            if not _live_auto_due():
+                continue
+            await asyncio.to_thread(live_auto_tick)
+        except Exception as exc:  # 自动开仓不能把整个事件循环带崩
+            _append_log(LIVE_AUTO_LOG, {"ts_ms": int(time.time() * 1000), "error": f"{type(exc).__name__}: {exc}"})
+
+
+async def live_watch_tick() -> None:
+    result = await asyncio.to_thread(live_watch)
+    _LIVE_WATCH["ts_ms"] = int(result.get("ts_ms") or time.time() * 1000)
+
+
+def _live_card_chat() -> str:
+    cfg = _notify_cfg()
+    return str(cfg.get("detail_chat_id") or cfg.get("chat_id") or "").strip()
+
+
+def _live_card_message_id() -> str:
+    """上次发出的实盘卡 message_id：从 card.jsonl 的最后一条有 id 的记录里取。"""
+    if _LIVE_CARD["message_id"]:
+        return str(_LIVE_CARD["message_id"])
+    if not LIVE_CARD_LOG.exists():
+        return ""
+    mid = ""
+    for line in LIVE_CARD_LOG.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            got = str(json.loads(line).get("message_id") or "")
+        except json.JSONDecodeError:
+            continue
+        if got:
+            mid = got
+    _LIVE_CARD["message_id"] = mid
+    return mid
+
+
+def push_live_card(live: dict[str, Any] | None = None) -> dict[str, Any]:
+    """发/原地重绘实盘仓位卡；卡片删了或过期就重发一张并换 id。"""
+    chat = _live_card_chat()
+    if not NOTIFIER.available() or not chat:
+        return {"ok": False, "skipped": "未配置推送群"}
+    live = live or live_payload()
+    card = build_live_card(live=live, watch=live.get("watch") or {}, url=_public_url())
+    message_id = _live_card_message_id()
+    if message_id:
+        out = NOTIFIER.patch_card(message_id, card)
+        if out.get("ok"):
+            _LIVE_CARD["patched"] = int(_LIVE_CARD.get("patched") or 0) + 1
+            _append_log(LIVE_CARD_LOG, {"ts_ms": int(time.time() * 1000), "message_id": message_id, "action": "patch", "ok": True})
+            return out
+    out = NOTIFIER.send_card(card, chat)
+    if out.get("ok") and out.get("message_id"):
+        _LIVE_CARD["message_id"] = str(out["message_id"])
+        _LIVE_CARD["sent"] = int(_LIVE_CARD.get("sent") or 0) + 1
+        _append_log(LIVE_CARD_LOG, {"ts_ms": int(time.time() * 1000), "message_id": _LIVE_CARD["message_id"], "action": "send", "ok": True})
+    else:
+        _LIVE_CARD["errors"] = int(_LIVE_CARD.get("errors") or 0) + 1
+    return out
+
+
+def _live_card_signature(live: dict[str, Any]) -> tuple[str, ...]:
+    return tuple(sorted(str(p.get("symbol")) for p in (live.get("positions") or [])))
+
+
+async def live_card_loop() -> None:
+    """实盘仓位卡：每 15 分钟原地重绘 + 持仓数变化时立即重绘；顺带盯浮盈变化。
+
+    空仓不刷：起始就没有持仓时一条也不发，避免每 15 分钟推送一张「无持仓」。
+    卡片走「仓位详情」，浮盈提醒走「仓位异动」，所以这里不能因为详情群没配就整段退出。
+    """
+    while True:
+        await asyncio.sleep(15)
+        try:
+            if not NOTIFIER.available():
+                continue
+            live = await asyncio.to_thread(live_payload)
+            if not live.get("has_keys"):
+                continue
+            await asyncio.to_thread(_live_pnl_watch, live)
+            if not _live_card_chat():
+                continue
+            sig = _live_card_signature(live)
+            prev = _LIVE_CARD["signature"]
+            changed = prev is not None and sig != prev
+            due = int(time.time() * 1000) - int(_LIVE_CARD["last_ms"]) >= LIVE_CARD_S * 1000
+            if prev is None and not sig:
+                _LIVE_CARD["signature"] = sig
+                continue
+            if not (changed or (due and sig)):
+                continue
+            await asyncio.to_thread(push_live_card, live)
+            _LIVE_CARD["signature"] = sig
+            _LIVE_CARD["last_ms"] = int(time.time() * 1000)
+            if changed:
+                publish({"type": "live", "data": live})
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # 卡片失败不影响巡检与下单
+            continue
+
+
+
+@app.get("/api/optimize")
+def optimize_status() -> dict[str, Any]:
+    return OPTIMIZER.status(load_config())
+
+
+@app.post("/api/optimize/start")
+def optimize_start(body: OptimizeBody) -> dict[str, Any]:
+    try:
+        return {"ok": True, "optimize": OPTIMIZER.start(body.symbol, body.freq, body.rounds, load_config())}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/optimize/stop")
+def optimize_stop() -> dict[str, Any]:
+    OPTIMIZER.stop()
+    return {"ok": True, "optimize": OPTIMIZER.status(load_config())}
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

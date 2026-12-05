@@ -9,10 +9,53 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from src.ingest import FREQ_MS, clean_ohlcv, detect_gaps, drop_unclosed
+from src.ingest import (
+    FREQ_MS,
+    clean_ohlcv,
+    detect_gaps,
+    drop_unclosed,
+    read_klines_csv,
+)
 from tests.conftest import make_raw_klines
 
 NOW_MS = 1_800_000_000_000  # 固定「当前时间」，晚于所有合成数据
+
+
+class TestReadKlinesCsv:
+    """归档 CSV 的两种格式：带表头 / 不带表头（实测两者会在同一标的混用）。"""
+
+    def test_headerless_and_header_files_concat_without_nan(
+        self, tmp_path, raw_klines: pd.DataFrame
+    ) -> None:
+        with_header = tmp_path / "S-1h-2022-01.csv"
+        headerless = tmp_path / "S-1h-2022-02.csv"
+        raw_klines.to_csv(with_header, index=False)
+        raw_klines.to_csv(headerless, index=False, header=False)
+
+        left = read_klines_csv(with_header)
+        right = read_klines_csv(headerless)
+        assert list(left.columns) == list(right.columns)
+        assert len(left) == len(right) == len(raw_klines)
+
+        merged = pd.concat([left, right], ignore_index=True)
+        # 无表头档的行数不能被首行当表头吃掉，合并后 open_time 不得出现 NaN
+        assert len(merged) == 2 * len(raw_klines)
+        assert merged["open_time"].isna().sum() == 0
+
+    def test_extra_ignore_column_is_tolerated(self, tmp_path, raw_klines: pd.DataFrame) -> None:
+        path = tmp_path / "S-1h-2022-03.csv"
+        full = raw_klines.assign(
+            close_time=0, quote_volume=0.0, count=0,
+            taker_buy_volume=0.0, taker_buy_quote_volume=0.0, ignore=0,
+        )
+        full.to_csv(path, index=False)
+        df = read_klines_csv(path)
+        assert list(df.columns) == [
+            "open_time", "open", "high", "low", "close", "volume",
+            "close_time", "quote_volume", "count",
+            "taker_buy_volume", "taker_buy_quote_volume", "ignore",
+        ]
+        assert str(df["open_time"].iloc[0]).isdigit()
 
 
 class TestDetectGaps:

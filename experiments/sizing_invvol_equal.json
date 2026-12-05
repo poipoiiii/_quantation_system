@@ -1,0 +1,173 @@
+{
+  "experiment": "sizing_invvol_vs_equal",
+  "registered_at": "2026-12-04",
+  "data_range": [
+    "2022-01-01 00:00:00+00:00",
+    "2026-12-04 00:00:00+00:00"
+  ],
+  "symbols": [
+    "1000SHIBUSDT",
+    "ALGOUSDT",
+    "ATOMUSDT",
+    "BANDUSDT",
+    "BNBUSDT",
+    "CHZUSDT",
+    "CTKUSDT",
+    "DOGEUSDT",
+    "ENJUSDT",
+    "GALAUSDT",
+    "IOSTUSDT",
+    "KNCUSDT",
+    "MANAUSDT",
+    "NKNUSDT",
+    "QTUMUSDT",
+    "SANDUSDT",
+    "SOLUSDT",
+    "TLMUSDT",
+    "VETUSDT",
+    "YFIUSDT"
+  ],
+  "legs": 4,
+  "cost_per_side_bps": 7.0,
+  "segments": {
+    "development": {
+      "equal": {
+        "days": 1095,
+        "cagr": -0.1529,
+        "vol": 0.3412,
+        "sharpe": -0.311,
+        "max_drawdown": -0.554,
+        "total_return": -0.3922,
+        "gross_ann": 0.1278,
+        "cost_ann": 0.2339,
+        "avg_turnover": 0.916
+      },
+      "equal_fund": {
+        "days": 1095,
+        "cagr": -0.2409,
+        "vol": 0.3412,
+        "sharpe": -0.632,
+        "max_drawdown": -0.6627,
+        "total_return": -0.5625,
+        "gross_ann": 0.1278,
+        "cost_ann": 0.3434,
+        "avg_turnover": 0.916
+      },
+      "invvol": {
+        "days": 1095,
+        "cagr": -0.2304,
+        "vol": 0.4216,
+        "sharpe": -0.406,
+        "max_drawdown": -0.6956,
+        "total_return": -0.5441,
+        "gross_ann": 0.0359,
+        "cost_ann": 0.207,
+        "avg_turnover": 0.81
+      },
+      "invvol_fund": {
+        "days": 1095,
+        "cagr": -0.3103,
+        "vol": 0.4216,
+        "sharpe": -0.666,
+        "max_drawdown": -0.7682,
+        "total_return": -0.6719,
+        "gross_ann": 0.0359,
+        "cost_ann": 0.3165,
+        "avg_turnover": 0.81
+      },
+      "delta": {
+        "sharpe": -0.095,
+        "max_drawdown": -0.1416,
+        "cagr": -0.0775
+      },
+      "conditions": {
+        "sharpe_gain_ge_0.15": false,
+        "mdd_worse_le_2pp": false,
+        "cagr_not_lower": false
+      },
+      "verdict": "FAIL",
+      "delta_fund": {
+        "sharpe": -0.034,
+        "max_drawdown": -0.1055,
+        "cagr": -0.0694
+      },
+      "conditions_fund": {
+        "sharpe_gain_ge_0.15": false,
+        "mdd_worse_le_2pp": false,
+        "cagr_not_lower": false
+      },
+      "verdict_with_funding": "FAIL"
+    },
+    "confirmation": {
+      "equal": {
+        "days": 699,
+        "cagr": 0.1097,
+        "vol": 0.3151,
+        "sharpe": 0.492,
+        "max_drawdown": -0.2184,
+        "total_return": 0.2206,
+        "gross_ann": 0.3915,
+        "cost_ann": 0.2363,
+        "avg_turnover": 0.925
+      },
+      "equal_fund": {
+        "days": 699,
+        "cagr": -0.0054,
+        "vol": 0.3151,
+        "sharpe": 0.145,
+        "max_drawdown": -0.2673,
+        "total_return": -0.0103,
+        "gross_ann": 0.3915,
+        "cost_ann": 0.3458,
+        "avg_turnover": 0.925
+      },
+      "invvol": {
+        "days": 699,
+        "cagr": 0.2467,
+        "vol": 0.3413,
+        "sharpe": 0.817,
+        "max_drawdown": -0.2561,
+        "total_return": 0.5254,
+        "gross_ann": 0.4743,
+        "cost_ann": 0.1954,
+        "avg_turnover": 0.765
+      },
+      "invvol_fund": {
+        "days": 699,
+        "cagr": 0.1436,
+        "vol": 0.3414,
+        "sharpe": 0.564,
+        "max_drawdown": -0.318,
+        "total_return": 0.293,
+        "gross_ann": 0.4743,
+        "cost_ann": 0.2817,
+        "avg_turnover": 0.765
+      },
+      "delta": {
+        "sharpe": 0.325,
+        "max_drawdown": -0.0377,
+        "cagr": 0.137
+      },
+      "conditions": {
+        "sharpe_gain_ge_0.15": true,
+        "mdd_worse_le_2pp": false,
+        "cagr_not_lower": true
+      },
+      "verdict": "FAIL",
+      "delta_fund": {
+        "sharpe": 0.419,
+        "max_drawdown": -0.0507,
+        "cagr": 0.149
+      },
+      "conditions_fund": {
+        "sharpe_gain_ge_0.15": true,
+        "mdd_worse_le_2pp": false,
+        "cagr_not_lower": true
+      },
+      "verdict_with_funding": "FAIL"
+    }
+  },
+  "verdict": "FAIL",
+  "verdict_with_funding": "FAIL",
+  "cost_note": "verdict 用预登记口径（手续费+滑点 7bp/边）；verdict_with_funding 另外按 CostModel.funding_bps_per_8h=1.0bp 计每日 3 次结算，两侧均计（保守）。"
+}

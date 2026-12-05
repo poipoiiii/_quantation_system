@@ -1,0 +1,134 @@
+[
+  {
+    "feature": "feat_log_ret_1",
+    "label": "label_ret_24",
+    "ic_freq": "1D",
+    "min_symbols": 5,
+    "n_symbols": 6,
+    "symbols": [
+      "BTCUSDT",
+      "ETHUSDT",
+      "SOLUSDT",
+      "BNBUSDT",
+      "XRPUSDT",
+      "DOGEUSDT"
+    ],
+    "n_cross_sections": 16752,
+    "n_dropped_cross_sections": 24,
+    "n_periods": 698,
+    "ic_mean": -0.005636753995685688,
+    "ic_ir": -0.05750439175701197,
+    "ic_positive_ratio": 0.47421203438395415,
+    "passed": false
+  },
+  {
+    "feature": "feat_log_ret_24",
+    "label": "label_ret_24",
+    "ic_freq": "1D",
+    "min_symbols": 5,
+    "n_symbols": 6,
+    "symbols": [
+      "BTCUSDT",
+      "ETHUSDT",
+      "SOLUSDT",
+      "BNBUSDT",
+      "XRPUSDT",
+      "DOGEUSDT"
+    ],
+    "n_cross_sections": 16752,
+    "n_dropped_cross_sections": 24,
+    "n_periods": 698,
+    "ic_mean": -0.013465890955233695,
+    "ic_ir": -0.04415553195074433,
+    "ic_positive_ratio": 0.4799426934097421,
+    "passed": false
+  },
+  {
+    "feature": "feat_lowvol_20",
+    "label": "label_ret_24",
+    "ic_freq": "1D",
+    "min_symbols": 5,
+    "n_symbols": 6,
+    "symbols": [
+      "BTCUSDT",
+      "ETHUSDT",
+      "SOLUSDT",
+      "BNBUSDT",
+      "XRPUSDT",
+      "DOGEUSDT"
+    ],
+    "n_cross_sections": 16752,
+    "n_dropped_cross_sections": 24,
+    "n_periods": 698,
+    "ic_mean": 0.06345149953182709,
+    "ic_ir": 0.16875511736592458,
+    "ic_positive_ratio": 0.5687679083094556,
+    "passed": false
+  },
+  {
+    "feature": "feat_rev_24",
+    "label": "label_ret_24",
+    "ic_freq": "1D",
+    "min_symbols": 5,
+    "n_symbols": 6,
+    "symbols": [
+      "BTCUSDT",
+      "ETHUSDT",
+      "SOLUSDT",
+      "BNBUSDT",
+      "XRPUSDT",
+      "DOGEUSDT"
+    ],
+    "n_cross_sections": 16752,
+    "n_dropped_cross_sections": 24,
+    "n_periods": 698,
+    "ic_mean": 0.013465890955233695,
+    "ic_ir": 0.04415553195074433,
+    "ic_positive_ratio": 0.5200573065902578,
+    "passed": false
+  },
+  {
+    "feature": "feat_vol_20",
+    "label": "label_ret_24",
+    "ic_freq": "1D",
+    "min_symbols": 5,
+    "n_symbols": 6,
+    "symbols": [
+      "BTCUSDT",
+      "ETHUSDT",
+      "SOLUSDT",
+      "BNBUSDT",
+      "XRPUSDT",
+      "DOGEUSDT"
+    ],
+    "n_cross_sections": 16752,
+    "n_dropped_cross_sections": 24,
+    "n_periods": 698,
+    "ic_mean": -0.06345149953182709,
+    "ic_ir": -0.16875511736592458,
+    "ic_positive_ratio": 0.43123209169054444,
+    "passed": false
+  },
+  {
+    "feature": "feat_zscore_20",
+    "label": "label_ret_24",
+    "ic_freq": "1D",
+    "min_symbols": 5,
+    "n_symbols": 6,
+    "symbols": [
+      "BTCUSDT",
+      "ETHUSDT",
+      "SOLUSDT",
+      "BNBUSDT",
+      "XRPUSDT",
+      "DOGEUSDT"
+    ],
+    "n_cross_sections": 16752,
+    "n_dropped_cross_sections": 24,
+    "n_periods": 698,
+    "ic_mean": 0.006028881850996182,
+    "ic_ir": 0.025796988156778708,
+    "ic_positive_ratio": 0.5100286532951289,
+    "passed": false
+  }
+]

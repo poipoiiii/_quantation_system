@@ -18,6 +18,10 @@ data/processed/
 # 审计记录含本机绝对路径，属可再生产物
 data/meta/*.json
 
+# 交易账本属于本机运行态数据，不入库
+data/paper/
+data/live/
+
 # 实验图表等二进制产物
 experiments/**/*.png
 experiments/**/*.html

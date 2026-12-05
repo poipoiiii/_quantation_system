@@ -1,0 +1,54 @@
+{
+  "columns": [
+    "feat_basis",
+    "feat_basis_z30d",
+    "feat_fund_last",
+    "feat_fund_cum_24h",
+    "feat_vol_20"
+  ],
+  "min_symbols": 20,
+  "coverage_symbols": {
+    "feat_basis": 90,
+    "feat_basis_z30d": 90,
+    "feat_fund_last": 92,
+    "feat_fund_cum_24h": 92,
+    "feat_vol_20": 92
+  },
+  "matrix": {
+    "feat_basis": {
+      "feat_basis": 1.0,
+      "feat_basis_z30d": 0.822185,
+      "feat_fund_last": 0.121033,
+      "feat_fund_cum_24h": 0.116204,
+      "feat_vol_20": -0.046289
+    },
+    "feat_basis_z30d": {
+      "feat_basis": 0.822185,
+      "feat_basis_z30d": 1.0,
+      "feat_fund_last": 0.077303,
+      "feat_fund_cum_24h": 0.062267,
+      "feat_vol_20": -0.012278
+    },
+    "feat_fund_last": {
+      "feat_basis": 0.121033,
+      "feat_basis_z30d": 0.077303,
+      "feat_fund_last": 1.0,
+      "feat_fund_cum_24h": 0.680411,
+      "feat_vol_20": 0.013665
+    },
+    "feat_fund_cum_24h": {
+      "feat_basis": 0.116204,
+      "feat_basis_z30d": 0.062267,
+      "feat_fund_last": 0.680411,
+      "feat_fund_cum_24h": 1.0,
+      "feat_vol_20": 0.004526
+    },
+    "feat_vol_20": {
+      "feat_basis": -0.046289,
+      "feat_basis_z30d": -0.012278,
+      "feat_fund_last": 0.013665,
+      "feat_fund_cum_24h": 0.004526,
+      "feat_vol_20": 1.0
+    }
+  }
+}

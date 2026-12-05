@@ -1,0 +1,172 @@
+[
+  {
+    "feature": "feat_log_ret_1",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.01663963772284702,
+    "ic_ir": -0.5663732597170846,
+    "ic_positive_ratio": 0.3116696812823551,
+    "n_obs": 16033,
+    "passed": false
+  },
+  {
+    "feature": "feat_log_ret_24",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.05325383905274725,
+    "ic_ir": -0.3980846774793543,
+    "ic_positive_ratio": 0.3291336618224911,
+    "n_obs": 16033,
+    "passed": false
+  },
+  {
+    "feature": "feat_zscore_20",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.03071664361028848,
+    "ic_ir": -0.2910422038067496,
+    "ic_positive_ratio": 0.3809018898521799,
+    "n_obs": 16033,
+    "passed": false
+  },
+  {
+    "feature": "feat_vol_20",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": 0.027637495422887633,
+    "ic_ir": 0.20670488599741707,
+    "ic_positive_ratio": 0.5387637996631947,
+    "n_obs": 16033,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_cnt_6h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": 0.016288460613164402,
+    "ic_ir": 0.2468005954580432,
+    "ic_positive_ratio": 0.6231522484874945,
+    "n_obs": 16033,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_cnt_24h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": 0.036399888861519694,
+    "ic_ir": 0.3000884931053578,
+    "ic_positive_ratio": 0.6379342605875382,
+    "n_obs": 16033,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_headline_cnt_24h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": NaN,
+    "ic_ir": NaN,
+    "ic_positive_ratio": NaN,
+    "n_obs": 0,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_macro_cnt_24h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": 0.036399888861519694,
+    "ic_ir": 0.3000884931053578,
+    "ic_positive_ratio": 0.6379342605875382,
+    "n_obs": 16033,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_high_impact_24h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": 0.03681737560378941,
+    "ic_ir": 0.30157042195738404,
+    "ic_positive_ratio": 0.642424998440716,
+    "n_obs": 16033,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_minutes_since_last",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.09767049465435819,
+    "ic_ir": -0.6330502074799514,
+    "ic_positive_ratio": 0.25104472026445457,
+    "n_obs": 16033,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_surprise_last",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": NaN,
+    "ic_ir": NaN,
+    "ic_positive_ratio": NaN,
+    "n_obs": 0,
+    "passed": false
+  },
+  {
+    "feature": "feat_rev_24",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": 0.05325383905274725,
+    "ic_ir": 0.3980846774793543,
+    "ic_positive_ratio": 0.6708663381775088,
+    "n_obs": 16033,
+    "passed": false
+  },
+  {
+    "feature": "feat_fund_last",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.025471651089655684,
+    "ic_ir": -0.18096067916453032,
+    "ic_positive_ratio": 0.4177009917046092,
+    "n_obs": 16033,
+    "passed": false
+  },
+  {
+    "feature": "feat_fund_cum_24h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.038758394516547466,
+    "ic_ir": -0.24134834535153205,
+    "ic_positive_ratio": 0.3990519553421069,
+    "n_obs": 16033,
+    "passed": false
+  },
+  {
+    "feature": "feat_fund_mean_24h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.04210448244797198,
+    "ic_ir": -0.2677151773148781,
+    "ic_positive_ratio": 0.392440591280484,
+    "n_obs": 16033,
+    "passed": false
+  },
+  {
+    "feature": "feat_fund_zscore_30d",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.00869265265207341,
+    "ic_ir": -0.05946959561679002,
+    "ic_positive_ratio": 0.5037110958647789,
+    "n_obs": 16033,
+    "passed": false
+  },
+  {
+    "feature": "feat_fund_crowd_24h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": 0.038758394516547466,
+    "ic_ir": 0.24134834535153205,
+    "ic_positive_ratio": 0.6009480446578931,
+    "n_obs": 16033,
+    "passed": false
+  }
+]

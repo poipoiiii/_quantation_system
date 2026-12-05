@@ -1,0 +1,112 @@
+[
+  {
+    "feature": "feat_log_ret_1",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.013728774189332334,
+    "ic_ir": -0.4474131018368145,
+    "ic_positive_ratio": 0.3584656084656085,
+    "n_obs": 42336,
+    "passed": false
+  },
+  {
+    "feature": "feat_log_ret_24",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.06526907087302303,
+    "ic_ir": -0.4881411320205191,
+    "ic_positive_ratio": 0.310873726750644,
+    "n_obs": 42313,
+    "passed": false
+  },
+  {
+    "feature": "feat_zscore_20",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.04691483729982673,
+    "ic_ir": -0.4594056954151873,
+    "ic_positive_ratio": 0.32525166595774846,
+    "n_obs": 42318,
+    "passed": false
+  },
+  {
+    "feature": "feat_vol_20",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": 0.0346225452045575,
+    "ic_ir": 0.24757313578182144,
+    "ic_positive_ratio": 0.5721104993265118,
+    "n_obs": 42317,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_cnt_6h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": 0.005909928587087219,
+    "ic_ir": 0.07989048592327473,
+    "ic_positive_ratio": 0.536072002267788,
+    "n_obs": 42332,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_cnt_24h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": 0.014219332284142868,
+    "ic_ir": 0.11732712959721239,
+    "ic_positive_ratio": 0.5631469490003309,
+    "n_obs": 42314,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_headline_cnt_24h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": NaN,
+    "ic_ir": NaN,
+    "ic_positive_ratio": NaN,
+    "n_obs": 0,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_macro_cnt_24h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": 0.014219332284142868,
+    "ic_ir": 0.11732712959721239,
+    "ic_positive_ratio": 0.5631469490003309,
+    "n_obs": 42314,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_high_impact_24h",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": 0.016506331941957844,
+    "ic_ir": 0.13667977016902905,
+    "ic_positive_ratio": 0.5662192182256464,
+    "n_obs": 42314,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_minutes_since_last",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": -0.02790245623058957,
+    "ic_ir": -0.17208223079231583,
+    "ic_positive_ratio": 0.436190566171434,
+    "n_obs": 42337,
+    "passed": false
+  },
+  {
+    "feature": "feat_news_surprise_last",
+    "label": "label_ret_24",
+    "ic_window": 720,
+    "ic_mean": NaN,
+    "ic_ir": NaN,
+    "ic_positive_ratio": NaN,
+    "n_obs": 0,
+    "passed": false
+  }
+]

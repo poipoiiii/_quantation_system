@@ -158,6 +158,7 @@ class TrainReport:
     model: str
     label_col: str
     feature_cols: tuple[str, ...]
+    dropped_feature_cols: tuple[str, ...]
     horizon_bars: int
     seed: int
     git_rev: str
@@ -200,6 +201,12 @@ def run_walk_forward(
     feature_cols = tuple(sorted(c for c in df.columns if c.startswith("feat_")))
     if not feature_cols:
         raise KeyError("数据中无 feat_* 列，先运行 src/features.py")
+    # 全 NaN 列必须剔除：例如还没有预期值来源的 feat_news_surprise_last。
+    # 留着它会让下面的 dropna 把整表清空，表现为「一行都训不了」而不是「缺一列」。
+    dropped = tuple(c for c in feature_cols if not df[c].notna().any())
+    feature_cols = tuple(c for c in feature_cols if c not in dropped)
+    if not feature_cols:
+        raise KeyError(f"所有 feat_* 列都是全 NaN（{list(dropped)}），无法训练")
 
     label_col = next((c for c in df.columns if c.startswith("label_ret_")), None)
     if label_col is None:
@@ -259,6 +266,7 @@ def run_walk_forward(
         model=model_name,
         label_col=label_col,
         feature_cols=feature_cols,
+        dropped_feature_cols=dropped,
         horizon_bars=horizon,
         seed=seed,
         git_rev=_git_rev(),
