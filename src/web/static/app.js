@@ -58,7 +58,13 @@ function paintHtml(el, html) {
   el.innerHTML = html;
 }
 const fmtPct = (v) => (v == null ? "—" : (v > 0 ? "+" : "") + (v * 100).toFixed(2) + "%");
-const fmtQty = (v) => (Math.abs(v) >= 1 ? v.toFixed(4) : v.toFixed(6));
+// 数量去掉尾随零：0.640000 在手机一列里纯粹占位，有效位一个不少
+const fmtQty = (v) => {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return "—";
+  const s = (Math.abs(n) >= 1 ? n.toFixed(4) : n.toFixed(6)).replace(/0+$/, "").replace(/\.$/, "");
+  return s === "" || s === "-" ? "0" : s;
+};
 // 固定宽度 "YYYY-MM-DD HH:mm:ss"：zh-CN 不加前导零会让日期段长度不定，
 // 各处统一用 slice(11) 取时间时会把 16:52 切成 6:52，看着像时区错了。
 const BJ_FMT = new Intl.DateTimeFormat("en-CA", {
@@ -80,6 +86,8 @@ const bjDateTime = (ms) => {
 };
 const bjDay = (ms) => bjDateTime(ms).slice(0, 10);
 const signOf = (v) => (v > 0 ? "pos" : v < 0 ? "neg" : "flat");
+// 面板里的成句（对账、告警）用缩写标的：手机上一行只放得下二十几个字
+const shortSym = (s) => String(s || "").replace(/USDT$/, "");
 const esc = (s) =>
   String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -1319,6 +1327,10 @@ function liveLayout() {
       <div id="lv-gates"></div>
     </div>
     <div class="block">
+      <div class="block-head"><h2>持仓成本</h2><span class="annot">资金费按当前费率外推；已付金额来自交易所 income 流水（正数 = 付出）</span></div>
+      <div id="lv-funding"></div>
+    </div>
+    <div class="block">
       <div class="block-head"><h2>实盘下单</h2><span class="annot">只允许 MARKET，避免挂单留下未计入额度的名义</span></div>
       <div id="lv-ticket">${ticketHTML("live")}</div>
     </div>
@@ -1353,6 +1365,22 @@ function renderLive(live) {
         <td>${chip(ok ? "done" : "empty", ok ? "通过" : "未满足")}</td></tr>`).join("")}</table>`;
 
   const orders = live.recent || [];
+  const fund = live.funding || {};
+  const fundItems = fund.items || [];
+  const num = (v, d = 4) => (v == null ? "—" : Number(v).toFixed(d));
+  $("#lv-funding").innerHTML = fundItems.length
+    ? `<table class="ledger dense">
+        <thead><tr><th>标的</th><th>方向</th><th>名义 USDT</th><th>费率 / 8h</th><th>成本 / 8h</th></tr></thead>
+        <tbody>${fundItems.map((f) => `<tr>
+          <td class="mono">${esc(f.symbol)}</td>
+          <td>${f.side === "LONG" ? "多" : "空"}</td>
+          <td class="mono">${num(f.notional_usdt, 2)}</td>
+          <td class="mono">${num(f.rate_8h_pct, 4)}%</td>
+          <td class="mono ${Number(f.cost_8h_usdt) > 0 ? "miss" : ""}">${num(f.cost_8h_usdt)}</td>
+        </tr>`).join("")}</tbody></table>
+        <p class="annot">每 8h ${num(fund.cost_8h_usdt)} · 每天 ${num(fund.cost_day_usdt)} · 占权益 ${num(fund.cost_day_pct_equity, 3)}% · 年化 ${num(fund.annual_pct_equity, 1)}%
+          · 今日已付 ${num(fund.paid_today_usdt)} · 近 7 日已付 ${num(fund.paid_7d_usdt)} USDT</p>`
+    : emptyBox("当前无持仓，没有资金费敞口。");
   $("#lv-receipts").innerHTML = orders.length
     ? `<table class="ledger dense">
         <thead><tr><th>时间</th><th>状态</th><th>标的</th><th>方向</th><th>数量</th><th>名义</th><th>回执 / 错误</th></tr></thead>
@@ -1883,19 +1911,19 @@ function boardLayout() {
         </div>
         <div class="bd-side">
           <div class="bd-panel">
-            <div class="bd-cap">模型截面 <span class="ref">L-03</span><span class="annot">低波因子排名 · 实盘下单依据</span></div>
+            <div class="bd-cap">模型截面 <span class="ref">L-03</span></div>
             <div id="lv-rank" class="bd-body"></div>
           </div>
           <div class="bd-panel">
-            <div class="bd-cap">交易所持仓 <span class="ref">L-01</span><span class="annot">positionRisk · 不做自动对齐</span></div>
+            <div class="bd-cap">交易所持仓 <span class="ref">L-01</span></div>
             <div id="lv-pos" class="bd-body"></div>
           </div>
           <div class="bd-panel">
-            <div class="bd-cap">交易所巡检 <span class="ref">L-05</span><span class="annot">每 5 分钟核对 SL/TP 条件单 · 缺失即补挂并告警</span></div>
+            <div class="bd-cap">交易所巡检 <span class="ref">L-05</span><span class="annot" title="每 5 分钟核对一次 SL/TP 条件单，缺失即补挂并告警">5 分钟一核</span></div>
             <div id="lv-watch" class="bd-body"></div>
           </div>
           <div class="bd-panel">
-            <div class="bd-cap">额度与最近回执 <span class="ref">L-02</span><span class="annot">三道闸 · 仅市价单</span></div>
+            <div class="bd-cap">最近回执 <span class="ref">L-02</span></div>
             <div id="lv-orders" class="bd-body"></div>
           </div>
         </div>
@@ -2191,7 +2219,7 @@ function renderLiveWatch(live) {
     return;
   }
   const when = bjDateTime(w.ts_ms).slice(5, 16);
-  const src = w.source === "exchange" ? "交易所条件单" : "本地登记";
+  const src = w.source === "exchange" ? "交易所" : "本地";
   if (w.error) {
     el.innerHTML = emptyBox(`巡检读取失败：${esc(w.error)}${stamp("缺口")}`);
     return;
@@ -2219,7 +2247,7 @@ function renderLiveWatch(live) {
   const recon = w.recon || [];
   const alerts = (w.recent_alerts || []).slice(-4).reverse();
   paintHtml(el,
-    `<div class="annot">巡检 ${when} · 来源 ${src}</div>` +
+    `<div class="annot">巡检 ${when} · ${src}</div>` +
     `<div class="lv-head lv-watch"><span>标的</span><span>止损</span><span>止盈</span><span>处理</span></div>` +
     items.map((item) => `<div class="lv-row lv-watch">
         <span class="mono">${esc(item.symbol)}</span>
@@ -2228,14 +2256,14 @@ function renderLiveWatch(live) {
         <span class="annot">${esc(note(item))}</span>
       </div>`).join("") +
     (recon.length
-      ? `<div class="annot">对账不一致：${recon.map((r) => `${esc(r.symbol)} 本地 ${r.local} / 交易所 ${r.exchange}`).join("；")}</div>`
+      ? `<div class="annot lv-miss">对账 ${recon.map((r) => `${esc(shortSym(r.symbol))} ${r.local}≠${r.exchange}`).join(" · ")}</div>`
       : w.recon_checked
-        ? `<div class="annot">对账一致（${w.recon_checked} 个标的与本地成交流水吻合）</div>`
-        : `<div class="annot">本地无成交流水（手工开仓），未对账</div>`) +
+        ? `<div class="annot lv-ok">对账一致（${w.recon_checked} 个标的）</div>`
+        : `<div class="annot">本地无成交流水，未对账</div>`) +
     (alerts.length
-      ? `<div class="annot">最近告警（24h）：${alerts
-          .map((a) => `${a.ts_ms ? bjDateTime(a.ts_ms).slice(11, 16) : "—"} ${esc(a.symbol)} ${esc(a.message || a.kind)}`)
-          .join("；")}</div>`
+      ? `<div class="annot">告警 ${alerts
+          .map((a) => `${a.ts_ms ? bjDateTime(a.ts_ms).slice(11, 16) : "—"} ${esc(shortSym(a.symbol))} ${esc(a.message || a.kind)}`)
+          .join(" · ")}</div>`
       : ""));
 }
 
@@ -2278,11 +2306,11 @@ function renderLiveEquity(live) {
     ? ` · 纵轴 ${e3(lo)}–${e3(hi)}`
     : "";
   paintHtml(el, `
-    <svg class="lv-spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="实盘权益曲线">
+    <svg class="lv-spark" data-sign="${delta > 0 ? "pos" : delta < 0 ? "neg" : "flat"}" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="实盘权益曲线">
       <line class="lv-spark-base" x1="0" y1="${baseY}" x2="${w}" y2="${baseY}"></line>
       <polyline points="${pts}" fill="none"></polyline>
     </svg>
-    <div class="annot lv-note">
+    <div class="annot lv-note" data-sign="${delta > 0 ? "pos" : delta < 0 ? "neg" : "flat"}">
       末 <span class="lv-note-v">${e3(vals[vals.length - 1])}</span>
       <span class="${delta > 0 ? "bd-pos" : delta < 0 ? "bd-neg" : ""}">${(delta > 0 ? "+" : "") + e3(delta)}</span>
       · ${vals.length} 点 · ${bjDateTime(last.ts_ms).slice(11, 16)}
@@ -2318,6 +2346,12 @@ function renderBoardLive(live) {
     bdKpi("未实现盈亏", acc.unrealized_usdt == null ? "—" : fmtMoney(acc.unrealized_usdt), signOf(acc.unrealized_usdt), "L-00"),
     bdKpi("已实现盈亏", inc.realized == null ? "—" : fmtMoney(inc.realized), signOf(inc.realized), "L-07"),
     bdKpi("手续费", inc.commission == null ? "—" : fmtMoney(inc.commission), "flat", "L-07"),
+    bdKpi(
+      "资金费",
+      inc.funding == null ? "—" : fmtMoney(-inc.funding),
+      inc.funding == null ? "flat" : -inc.funding > 0 ? "down" : "up",
+      "L-07",
+    ),
     bdKpi(
       "占用保证金",
       `${(Number(today.open_margin_usdt) || 0).toFixed(2)} / ${live.limits?.max_daily_margin ?? "—"} USDT · ${today.orders ?? "—"} 笔`,
@@ -2384,8 +2418,10 @@ function renderBoardLive(live) {
   const held = new Set(rows.map((p) => p.symbol));
   const advice = live.advice || {};
   paintHtml(rank, targets.length
-    ? `<div class="annot">时点 ${bjDateTime((S.signal || {}).as_of_ms || Date.now()).slice(5, 16)} · 白名单 ${targets.length} 个${
-        live.auto && live.auto.enabled ? " · 自动开仓已开" : " · 自动开仓关"}</div>` +
+    ? `<div class="annot">${bjDateTime((S.signal || {}).as_of_ms || Date.now()).slice(5, 16)} · ${targets.length} 个标的${
+        live.auto && live.auto.enabled
+          ? ` · <span class="lv-ok">自动开仓</span>`
+          : ` · <span class="lv-miss">自动开仓关</span>`}</div>` +
       `<div class="lv-head lv-rank"><span>标的</span><span>排名</span><span>ATR</span><span>方向</span><span>建议</span></div>` +
       targets.map((r) => `<div class="lv-row lv-rank">
         <span class="mono">${esc(r.symbol)}</span>
@@ -2400,19 +2436,21 @@ function renderBoardLive(live) {
       </div>`).join("")
     : emptyBox(`截面未读取${stamp("缺口")}`));
 
-  const recent = live.recent || [];
+  // 只列真正成交的回执：ERROR 是交易所拒单，已经在「仓位异动」群里报过，
+  // 留在面板上只会把列表撑长、把成交单挤出视野
+  const recent = (live.recent || []).filter((o) => o.status === "SENT");
   const limits = live.limits || {};
-  const head = `<div class="annot">单笔保证金 ≤ ${limits.max_order_margin ?? "—"} · 同时占用 ≤ ${limits.max_daily_margin ?? "—"} USDT · 每分钟 ${limits.max_orders_per_minute ?? "—"} 单 · 仅市价单</div>`;
+  const head = `<div class="annot">单笔 ≤ ${limits.max_order_margin ?? "—"} · 占用 ≤ ${limits.max_daily_margin ?? "—"} · ${limits.max_orders_per_minute ?? "—"} 单/分</div>`;
   paintHtml(orders, head + (recent.length
-    ? recent.map((o) => `<div class="lv-row lv-row-order" data-sign="${o.status === "SENT" ? "flat" : "neg"}">
+    ? recent.map((o) => `<div class="lv-row lv-row-order">
         <span class="mono">${bjDateTime(o.ts_ms).slice(11)}</span>
         <span class="mono">${esc(o.symbol)}</span>
         <span class="lv-side" data-side="${esc(o.side)}">${o.side === "BUY" ? "买" : "卖"}</span>
         <span class="mono">${fmtQty(o.quantity)}</span>
         <span class="mono">${fmtUsd(o.notional_usdt)}</span>
-        <span class="mono">${esc(o.status)}</span>
+        <span class="mono lv-ok">${esc(o.status)}</span>
       </div>`).join("")
-    : `<div class="annot">今日没有实盘下单回执</div>`) + (limitations ? `<div class="annot">${limitations}</div>` : ""));
+    : `<div class="annot">今日没有实盘成交回执</div>`) + (limitations ? `<div class="annot">${limitations}</div>` : ""));
   renderLiveWatch(live);
   renderLiveEquity(live);
 }

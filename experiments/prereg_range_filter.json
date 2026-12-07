@@ -1,0 +1,35 @@
+{
+  "registered_at": "2026-12-06",
+  "author": "poi大王 + AI",
+  "hypothesis": "在 feat_lowvol_20 截面组合上，按价格在 24h 区间中的位置过滤进场（做多仅当位置百分位 <= 阈值，做空仅当 >= 1-阈值），能提高组合的日频夏普与每笔期望；该改善在样本外仍然成立。",
+  "motivation": "实盘观察到模型在区间 70-82% 位置仍继续做多/做空，用户质疑缺少进场时机判断。",
+  "factor": "feat_lowvol_20",
+  "direction": "negative",
+  "portfolio": {
+    "rebalance": "1D，UTC 00:00 非重叠",
+    "hold_h": 24,
+    "long_leg": "截面排名前 40%（低波）等权，名义 0.5",
+    "short_leg": "截面排名后 40%（高波）等权，名义 0.5"
+  },
+  "variants": {
+    "baseline": "不过滤，两边始终满仓",
+    "range24": "主检验：区间窗口 24h，阈值 0.5",
+    "range48": "敏感性：区间窗口 48h，阈值 0.5",
+    "range24_t33": "敏感性：窗口 24h，阈值 0.33"
+  },
+  "range_definition": "pos_t = (close_t - min(low, N)) / (max(high, N) - min(low, N))，窗口截至 t（含），不使用未来数据",
+  "split": {
+    "train": ["2022-01-01", "2024-12-31"],
+    "holdout": ["2025-01-01", "2026-12-06"]
+  },
+  "costs": {"taker_bps": 5.0, "slippage_bps": 2.0, "note": "单边 7bps，按换手计；资金费率未计，两个对照同等受影响"},
+  "primary_metric": "holdout 夏普 - baseline 夏普 >= 0.10，且 train 方向一致",
+  "secondary_metrics": ["年化收益", "最大回撤", "日胜率", "平均敞口", "换手"],
+  "decision": "PASS → 进入 paper 观察；FAIL → 放弃位置过滤，不进入实盘",
+  "known_limits": [
+    "幸存者偏差：池中只含至今存续的合约",
+    "无流动性门槛：未按成交额筛选，小币噪声在池内",
+    "标签重叠：24 根标签重叠 23 根，日频非重叠采样已规避大部分，但区间过滤与收益存在自相关",
+    "有效宽度：92 个名义标的的有效宽度约 37"
+  ]
+}

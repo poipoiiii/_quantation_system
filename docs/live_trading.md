@@ -26,12 +26,14 @@
 
 ## 实盘额度（保证金口径，2026-12 用户决定放宽原「名义 20/50」硬闸）
 
-- `config.yaml → live_limits`：`max_order_margin=4.5`、`max_daily_margin=10`、`max_leverage=10`、`margin_target_pct=0.90`、`max_positions=2`。
+- `config.yaml → live_limits`：`max_order_margin=4.5`、`max_daily_margin=10`、`max_leverage=12`、`margin_target_pct=0.90`、`max_positions=2`。90% 是刻意留 10% 给手续费与滑点，不是"没用完"：满仓时两个标的大约各 4.5u 保证金，合计 ≈ 钱包的 85%。杠杆以交易所侧设置为准，`max_leverage` 只是硬顶（交易所设 10x 时这里写 12 也不会变 12x）。
+- 白名单（`universe.tradable`）：`ETHUSDT` / `TQQQUSDT`。XAUUSDT 已移出（波动太小，10 USDT 账户上 1.5×ATR 的 1R 只有几美分，阶梯基本走不动）；BTCUSDT 因最小名义 50 USDT 更早起就移出了。移出白名单后已有实仓不会被自动平掉，只能靠交易所侧 SL/TP 或人工处理。
 - 换算：`保证金 = 名义 ÷ 交易所杠杆`，杠杆取 `leverage_map()`（`positionRisk`，按 base_url 缓存 60s），不是模型假设的倍数——交易所设的是 8× 就按 8× 算。
 - 老流水没有 `margin_usdt` 字段时按 `名义 ÷ 10` 折算（宁可少算，也不能换口径后把当天历史单当成压满）。
 - `state(open_margin=...)` 的 `today` 给三个数：`margin_usdt`（当日累计开出，只进复盘）、`open_margin_usdt`（当前占用，**额度闸唯一依据**）、`remaining_margin_usdt`（= 上限 − 占用）。前端只读后两个。
 - **日上限按「同时占用」而不是「当天累计」**（2026-12-05 用户选择）：累计口径下一次止损之后当天就再也开不出第二笔，与「每天要把 10u 用出去」直接冲突。现在平仓即释放，`positions_margin()` 读 `positionRisk` 的 `notional ÷ leverage`，2 秒缓存；`reduce_only` 平仓单不占额度（否则满仓时连止损都出不去）。
 - 占用必须来自刚读到的持仓：`live_payload()` 先 `live_account()` 再算占用，不能拿累计流水顶替。
+- 资金费成本（`funding_snapshot`，2026-12-06）：`premiumIndex` 的 `lastFundingRate`（60 秒缓存，weight 10）按持仓名义加权，算出每 8h / 每天成本与占权益比例；已付金额取 `income` 流水的 `FUNDING_FEE`（今日 + 近 7 日）。符号约定：正数 = 净付出，负数 = 净收取（空头在正费率下收钱）。页面位置：实盘页「持仓成本」块 + 大屏 KPI「资金费」。**资金费按名义计，12x 下同一权益的名义敞口约 9–10 倍，年化成本会被同比放大。**
 
 ## 模型自动开仓（`live_auto_tick`，违反原「实盘不自动开仓」约束，用户明确要求）
 
@@ -39,6 +41,7 @@
 - 预算：`钱包 × 90% − 已占用保证金`，按剩余标的数均分，且不超过 `max_order_margin`；只用 `totalWalletBalance`，不含浮盈。
 - 手数用 `round_qty()`（exchangeInfo 的 `stepSize`）取整，小于 `MIN_ORDER_NOTIONAL` 就跳过。
 - 新闻闸门 `block` → 跳过，`half` → 预算减半；成交后立刻 `_auto_protective` 挂 SL/TP，消息推「仓位异动」。
+- **逆势限价进场（2026-12-06 新增，`live_limits.entry_limit`）**：方向仍由因子决定，但不再市价追入。做多挂 `mid − 0.5×ATR`、做空挂 `mid + 0.5×ATR`，`timeInForce=GTX` 只做挂单方（价格被打穿就拒单，不会变成追价）。挂单记 `data/live/pending.json`，由 `live_pending_tick`（10 秒一拍）盯成交：FILLED 立刻补 SL/TP，超过 `ttl_s`（默认 1 小时）撤单；部分成交则撤余量并按已成交均价补保护。**挂单期间不占 `max_positions` 名额、不计保证金占用**，成交后从交易所持仓自然体现。`entry_limit.enabled=false` 可退回纯市价。模拟盘不走这条，仍是市价成交。
 - 坑：`signal_targets()` 返回的 `notional_usdt/margin_usdt` 是按**模拟盘权益**算的，实盘不能用，必须按钱包余额重算。
 - 坑：`leverage_map` 是进程级缓存且以 base_url 为键，测试之间要清 `_LEV_CACHE`，否则会串用上一个用例的杠杆。
 - 实盘账户缓存已从 10 秒收紧到 **2 秒**（`live_account(ttl_s=2.0)`），与推送同拍。代价是 `/fapi/v2/account` + `/positionRisk` 每分钟各 30 次（约 1500 weight/min，上限 2400）——再加两个标的的行情就能碰到 70%。因此加了两道保护：`_LIVE_ACCT_FETCH` 非阻塞锁（慢请求不叠线程重复打），以及失败后 30 秒错误缓存（被 429/断网时不至于每 2 秒重试到封 IP）。

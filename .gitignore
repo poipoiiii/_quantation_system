@@ -17,10 +17,18 @@ data/raw/
 data/processed/
 # 审计记录含本机绝对路径，属可再生产物
 data/meta/*.json
+data/meta/*.jsonl
+data/meta/*.csv
+data/meta/*.log
+data/meta/*.md
+data/logs/
 
 # 交易账本属于本机运行态数据，不入库
 data/paper/
 data/live/
+
+# 设计工具（impeccable skill）的本地工作区，非项目代码
+.impeccable/
 
 # 实验图表等二进制产物
 experiments/**/*.png

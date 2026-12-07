@@ -507,8 +507,21 @@ def leverage_map(client: BinanceFuturesClient, ttl_s: float = 60.0) -> dict[str,
     return dict(table)
 
 
-_MARGIN_CACHE: dict[str, Any] = {"ts": 0.0, "base": "", "value": 0.0}
+def set_leverage(client: BinanceFuturesClient, symbol: str, leverage: int) -> float:
+    """把交易所侧杠杆设成指定倍数，返回设置后交易所的实际读数。
 
+    历史坑（2026-12-06 实测）：代码只用 leverage_map 的读数算手数，却从不改交易所
+    杠杆，ETHUSDT 在交易所是逐仓 150x —— 名义按 12x 算（52.9 USDT），交易所只收
+    0.35 USDT 保证金，强平价离成本价 0.3%，止损（-4.8%）还没碰到就先被强平。
+    设完必须重新读一遍，调用方拿返回值做校验，不能假设设置一定生效。
+    """
+    lev = int(max(1, min(int(leverage), 125)))
+    client.signed_post("/fapi/v1/leverage", {"symbol": symbol, "leverage": lev})
+    _LEV_CACHE["ts"] = 0.0  # 让 leverage_map 重新拉一遍，别拿到旧读数
+    return float(leverage_map(client, ttl_s=0).get(symbol) or 0.0)
+
+
+_MARGIN_CACHE: dict[str, Any] = {"ts": 0.0, "base": "", "value": 0.0}
 
 def positions_margin(client: BinanceFuturesClient, ttl_s: float = 2.0) -> float:
     """当前持仓占用的保证金合计：Σ(|名义| ÷ 该标的交易所杠杆)。
@@ -642,6 +655,7 @@ class LiveBroker:
         origin: str = "manual",
         leverage: float | None = None,
         open_margin: float | None = None,
+        limit_price: float | None = None,
     ) -> dict[str, Any]:
         validate_order(symbol, side, quantity)
         if not self.enabled():
@@ -651,7 +665,9 @@ class LiveBroker:
             raise TradeRejected(f"确认串不匹配：需精确输入 {expected}")
 
         mark = self.client.mark_price(symbol)
-        notional = quantity * mark
+        # 限价单按挂单价算名义（逆势挂单比标记价更差，用更差的价格校验额度才是保守的）
+        ref = float(limit_price) if limit_price else mark
+        notional = quantity * ref
         if notional < MIN_ORDER_NOTIONAL:
             raise TradeRejected(
                 f"名义价值 {notional:.2f} USDT 低于交易所最小 {MIN_ORDER_NOTIONAL:.0f} USDT"
@@ -688,9 +704,10 @@ class LiveBroker:
             "origin": origin,
             "symbol": symbol,
             "side": side,
-            "type": "MARKET",
+            "type": "LIMIT" if limit_price else "MARKET",
             "quantity": quantity,
             "mark_price": round(mark, 8),
+            "limit_price": round(float(limit_price), 8) if limit_price else None,
             "notional_usdt": round(notional, 4),
             "margin_usdt": round(margin, 4),
             "leverage": lev,
@@ -709,11 +726,18 @@ class LiveBroker:
                 "ts_ms": gate.get("ts_ms"),
             }
         params: dict[str, str | int | float] = {
-            "symbol": symbol, "side": side, "type": "MARKET", "quantity": quantity,
+            "symbol": symbol, "side": side,
+            "type": "LIMIT" if limit_price else "MARKET",
+            "quantity": quantity,
+        }
+        if limit_price:
+            # GTX = 只做挂单方：价格已被打穿就直接拒单，不会变成追价市价单
+            params["price"] = round(float(limit_price), 8)
+            params["timeInForce"] = "GTX"
+        else:
             # RESULT 才回 avgPrice / executedQty：没有成交价就无法落 fills.jsonl，
             # 只能拿标记价冒充成交价，那等于编数据（红线 5.10）。
-            "newOrderRespType": "RESULT",
-        }
+            params["newOrderRespType"] = "RESULT"
         # 账户是双向持仓模式时必须指定 positionSide，否则交易所按 BOTH 拒单（-4061）。
         # 单向模式传 positionSide 反而报错，所以先问一次账户模式。
         try:

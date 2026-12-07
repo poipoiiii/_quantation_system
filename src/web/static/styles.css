@@ -837,6 +837,9 @@ body.no-scroll { overflow: hidden; }
   stroke-width: 1.2;
   vector-effect: non-scaling-stroke;
 }
+/* 涨绿跌红：整条线按区间净变化着色，基准虚线保持中性，不用渐变也不填色 */
+.lv-spark[data-sign="pos"] { color: var(--ok); }
+.lv-spark[data-sign="neg"] { color: var(--bad); }
 .lv-spark-base {
   stroke: var(--line-strong);
   stroke-width: 1;
@@ -852,6 +855,8 @@ body.no-scroll { overflow: hidden; }
   color: var(--ink-2);
 }
 .lv-note .lv-note-v { color: var(--ink); font-weight: 600; }
+.lv-note[data-sign="pos"] .lv-note-v { color: var(--ok); }
+.lv-note[data-sign="neg"] .lv-note-v { color: var(--bad); }
 #bd-live .bd-side { grid-template-rows: none; grid-auto-rows: auto; }
 
 /* 指标带：净值与收益率是主语，其余降一级、同基线排开 */

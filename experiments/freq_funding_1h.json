@@ -1,0 +1,312 @@
+{
+  "generated_at": "2026-12-06T04:30:54.048511+00:00",
+  "symbols": 92,
+  "cost_bps_side": 7.0,
+  "split": {
+    "train": [
+      "2022-01-01",
+      "2024-12-31"
+    ],
+    "holdout": [
+      "2025-01-01",
+      "2026-12-06"
+    ]
+  },
+  "arms": {
+    "freq_24h": {
+      "train": {
+        "net": {
+          "n": 1095,
+          "ann_return": -0.1328,
+          "sharpe": -0.99,
+          "max_dd": -0.5037,
+          "hit": 0.491
+        },
+        "gross": {
+          "n": 1095,
+          "ann_return": 0.0801,
+          "sharpe": 0.536,
+          "max_dd": -0.229,
+          "hit": 0.531
+        },
+        "ann_tcost": 0.1838,
+        "ann_fcost": 0.0357,
+        "avg_exposure": 1.0
+      },
+      "holdout": {
+        "net": {
+          "n": 704,
+          "ann_return": -0.0723,
+          "sharpe": -0.398,
+          "max_dd": -0.332,
+          "hit": 0.497
+        },
+        "gross": {
+          "n": 704,
+          "ann_return": 0.1805,
+          "sharpe": 0.88,
+          "max_dd": -0.1847,
+          "hit": 0.548
+        },
+        "ann_tcost": 0.1574,
+        "ann_fcost": 0.0836,
+        "avg_exposure": 1.0
+      },
+      "all": {
+        "net": {
+          "n": 1799,
+          "ann_return": -0.1096,
+          "sharpe": -0.713,
+          "max_dd": -0.6319,
+          "hit": 0.494
+        },
+        "gross": {
+          "n": 1799,
+          "ann_return": 0.1183,
+          "sharpe": 0.688,
+          "max_dd": -0.229,
+          "hit": 0.538
+        },
+        "ann_tcost": 0.1734,
+        "ann_fcost": 0.0545,
+        "avg_exposure": 1.0
+      }
+    },
+    "freq_168h": {
+      "train": {
+        "net": {
+          "n": 157,
+          "ann_return": -0.0951,
+          "sharpe": -0.677,
+          "max_dd": -0.3944,
+          "hit": 0.484
+        },
+        "gross": {
+          "n": 157,
+          "ann_return": -0.0311,
+          "sharpe": -0.215,
+          "max_dd": -0.2725,
+          "hit": 0.503
+        },
+        "ann_tcost": 0.0307,
+        "ann_fcost": 0.0375,
+        "avg_exposure": 1.0
+      },
+      "holdout": {
+        "net": {
+          "n": 100,
+          "ann_return": 0.1504,
+          "sharpe": 0.872,
+          "max_dd": -0.1355,
+          "hit": 0.56
+        },
+        "gross": {
+          "n": 100,
+          "ann_return": 0.284,
+          "sharpe": 1.561,
+          "max_dd": -0.1203,
+          "hit": 0.62
+        },
+        "ann_tcost": 0.026,
+        "ann_fcost": 0.0842,
+        "avg_exposure": 1.0
+      },
+      "all": {
+        "net": {
+          "n": 257,
+          "ann_return": -0.0064,
+          "sharpe": -0.042,
+          "max_dd": -0.3944,
+          "hit": 0.514
+        },
+        "gross": {
+          "n": 257,
+          "ann_return": 0.0812,
+          "sharpe": 0.51,
+          "max_dd": -0.2725,
+          "hit": 0.549
+        },
+        "ann_tcost": 0.0289,
+        "ann_fcost": 0.0557,
+        "avg_exposure": 1.0
+      }
+    },
+    "freq_336h": {
+      "train": {
+        "net": {
+          "n": 79,
+          "ann_return": -0.0289,
+          "sharpe": -0.186,
+          "max_dd": -0.2665,
+          "hit": 0.481
+        },
+        "gross": {
+          "n": 79,
+          "ann_return": 0.0239,
+          "sharpe": 0.15,
+          "max_dd": -0.1607,
+          "hit": 0.506
+        },
+        "ann_tcost": 0.0161,
+        "ann_fcost": 0.0368,
+        "avg_exposure": 1.0
+      },
+      "holdout": {
+        "net": {
+          "n": 49,
+          "ann_return": 0.1746,
+          "sharpe": 1.208,
+          "max_dd": -0.0927,
+          "hit": 0.571
+        },
+        "gross": {
+          "n": 49,
+          "ann_return": 0.3075,
+          "sharpe": 2.068,
+          "max_dd": -0.0653,
+          "hit": 0.673
+        },
+        "ann_tcost": 0.0132,
+        "ann_fcost": 0.0948,
+        "avg_exposure": 1.0
+      },
+      "all": {
+        "net": {
+          "n": 128,
+          "ann_return": 0.0446,
+          "sharpe": 0.292,
+          "max_dd": -0.2665,
+          "hit": 0.516
+        },
+        "gross": {
+          "n": 128,
+          "ann_return": 0.1246,
+          "sharpe": 0.792,
+          "max_dd": -0.1607,
+          "hit": 0.57
+        },
+        "ann_tcost": 0.015,
+        "ann_fcost": 0.059,
+        "avg_exposure": 1.0
+      }
+    },
+    "freq_720h": {
+      "train": {
+        "net": {
+          "n": 37,
+          "ann_return": -0.0546,
+          "sharpe": -0.366,
+          "max_dd": -0.3345,
+          "hit": 0.514
+        },
+        "gross": {
+          "n": 37,
+          "ann_return": -0.017,
+          "sharpe": -0.116,
+          "max_dd": -0.2724,
+          "hit": 0.595
+        },
+        "ann_tcost": 0.0082,
+        "ann_fcost": 0.0307,
+        "avg_exposure": 1.0
+      },
+      "holdout": {
+        "net": {
+          "n": 22,
+          "ann_return": 0.013,
+          "sharpe": 0.082,
+          "max_dd": -0.1627,
+          "hit": 0.545
+        },
+        "gross": {
+          "n": 22,
+          "ann_return": 0.1161,
+          "sharpe": 0.714,
+          "max_dd": -0.0907,
+          "hit": 0.727
+        },
+        "ann_tcost": 0.0069,
+        "ann_fcost": 0.0906,
+        "avg_exposure": 1.0
+      },
+      "all": {
+        "net": {
+          "n": 59,
+          "ann_return": -0.0299,
+          "sharpe": -0.198,
+          "max_dd": -0.3553,
+          "hit": 0.525
+        },
+        "gross": {
+          "n": 59,
+          "ann_return": 0.0308,
+          "sharpe": 0.202,
+          "max_dd": -0.2724,
+          "hit": 0.644
+        },
+        "ann_tcost": 0.0077,
+        "ann_fcost": 0.053,
+        "avg_exposure": 1.0
+      }
+    },
+    "freq_168h_range48": {
+      "train": {
+        "net": {
+          "n": 157,
+          "ann_return": -0.1421,
+          "sharpe": -0.627,
+          "max_dd": -0.6094,
+          "hit": 0.446
+        },
+        "gross": {
+          "n": 157,
+          "ann_return": -0.0513,
+          "sharpe": -0.217,
+          "max_dd": -0.5146,
+          "hit": 0.465
+        },
+        "ann_tcost": 0.057,
+        "ann_fcost": 0.0434,
+        "avg_exposure": 0.962
+      },
+      "holdout": {
+        "net": {
+          "n": 100,
+          "ann_return": -0.1188,
+          "sharpe": -0.446,
+          "max_dd": -0.5278,
+          "hit": 0.54
+        },
+        "gross": {
+          "n": 100,
+          "ann_return": 0.0343,
+          "sharpe": 0.12,
+          "max_dd": -0.461,
+          "hit": 0.59
+        },
+        "ann_tcost": 0.0562,
+        "ann_fcost": 0.1038,
+        "avg_exposure": 0.945
+      },
+      "all": {
+        "net": {
+          "n": 257,
+          "ann_return": -0.1331,
+          "sharpe": -0.55,
+          "max_dd": -0.7489,
+          "hit": 0.482
+        },
+        "gross": {
+          "n": 257,
+          "ann_return": -0.0188,
+          "sharpe": -0.074,
+          "max_dd": -0.5881,
+          "hit": 0.514
+        },
+        "ann_tcost": 0.0567,
+        "ann_fcost": 0.0669,
+        "avg_exposure": 0.955
+      }
+    }
+  }
+}

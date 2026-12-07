@@ -67,6 +67,7 @@ from src.web.trading import (  # noqa: E402
     floor_qty,
     leverage_map,
     round_price,
+    set_leverage,
     symbol_min_notional,
     live_funding_path,
     live_trades_path,
@@ -630,6 +631,26 @@ _LIVE_RISK_SENT: dict[str, float] = {}
 _LIVE_PNL_STATE: dict[str, Any] = {"signature": None, "last": None, "ts": 0.0}
 _LIVE_AUTO: dict[str, Any] = {"ts_ms": 0}
 LIVE_AUTO_LOG = LIVE_DIR / "auto.jsonl"
+PENDING_FILE = LIVE_DIR / "pending.json"  # 逆势限价进场的在途挂单（成交前不占名额、不计保证金）
+PENDING_LOG = LIVE_DIR / "pending.jsonl"
+
+
+def _pending_load() -> list[dict[str, Any]]:
+    try:
+        data = json.loads(PENDING_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
+
+
+def _pending_save(rows: list[dict[str, Any]]) -> None:
+    try:
+        PENDING_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = PENDING_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(PENDING_FILE)
+    except OSError:
+        pass  # 落盘失败不影响下单，下一拍会重建
 PROTECT_LOG = LIVE_DIR / "protect.jsonl"
 
 
@@ -824,6 +845,11 @@ def _live_limits() -> dict[str, Any]:
         "auto_interval_s": float(cfg.get("auto_interval_s") or 300),
         "max_positions": int(cfg.get("max_positions") or 3),
         "reopen_cooldown_s": float(cfg.get("reopen_cooldown_s") or 0),
+        "entry_limit": {
+            "enabled": bool((cfg.get("entry_limit") or {}).get("enabled", True)),
+            "offset_atr": float((cfg.get("entry_limit") or {}).get("offset_atr", 0.5)),
+            "ttl_s": float((cfg.get("entry_limit") or {}).get("ttl_s", 3600)),
+        },
     }
 
 
@@ -934,6 +960,11 @@ def _attach_live_extras(payload: dict[str, Any], client: BinanceFuturesClient | 
     }
     payload["watch"] = live_watch_state()
     payload["equity_curve"] = live_equity_curve()
+    payload["funding"] = funding_snapshot(client, payload) if client is not None else {
+        "items": [], "cost_8h_usdt": None, "cost_day_usdt": None,
+        "cost_day_pct_equity": None, "annual_pct_equity": None,
+        "paid_today_usdt": None, "paid_7d_usdt": None, "source": "未读取到 .env",
+    }
     payload["advice"] = _live_advice(client, payload.get("account") or {}) if client is not None else {}
     payload["state"] = live_state_reason(payload)
     if client is not None and not payload.get("error"):
@@ -987,6 +1018,69 @@ def live_income(client: BinanceFuturesClient, now_ms: int) -> dict[str, Any]:
     with _LIVE_LOCK:
         _LIVE_INCOME.update({"ts": now, "date": today, "data": data})
     return data
+
+
+_FUNDING_CACHE: dict[str, Any] = {"ts_ms": 0, "rates": {}}
+
+
+def funding_rates_cached(client: BinanceFuturesClient, ttl_s: float = 60.0) -> dict[str, float]:
+    """全市场资金费率快照（premiumIndex weight=10），60 秒缓存，避免 2 秒推送把它打成限流。"""
+    now_ms = int(time.time() * 1000)
+    with _LIVE_LOCK:
+        if _FUNDING_CACHE["rates"] and now_ms - int(_FUNDING_CACHE["ts_ms"]) < ttl_s * 1000:
+            return dict(_FUNDING_CACHE["rates"])
+    try:
+        rates = client.funding_rates()
+    except Exception:
+        return dict(_FUNDING_CACHE["rates"])  # 读失败沿用上一次，宁旧不缺
+    with _LIVE_LOCK:
+        _FUNDING_CACHE.update({"ts_ms": now_ms, "rates": rates})
+    return dict(rates)
+
+
+def funding_snapshot(client: BinanceFuturesClient, payload: dict[str, Any]) -> dict[str, Any]:
+    """持仓资金费：按当前费率外推的每 8h / 每天成本，以及交易所流水里的已付金额。
+
+    符号约定：cost > 0 表示净付出，< 0 表示净收取（空头在正费率下收钱）。
+    资金费按名义计，杠杆越高同一权益下越贵，这是 12x 下最容易被忽略的成本项。
+    """
+    acct = payload.get("account") or {}
+    equity = float(acct.get("equity_usdt") or 0.0)
+    rates = funding_rates_cached(client)
+    items: list[dict[str, Any]] = []
+    total8 = 0.0
+    for p in payload.get("positions") or []:
+        symbol = str(p.get("symbol") or "")
+        notional = float(p.get("qty") or 0.0) * float(p.get("mark_price") or 0.0)
+        rate = float(rates.get(symbol) or 0.0)
+        sign = 1.0 if p.get("side") == "LONG" else -1.0
+        cost8 = sign * notional * rate
+        total8 += cost8
+        items.append({
+            "symbol": symbol,
+            "side": p.get("side"),
+            "notional_usdt": round(notional, 2),
+            "rate_8h_pct": round(rate * 100, 4),
+            "cost_8h_usdt": round(cost8, 4),
+        })
+    day = total8 * 3  # 每 8 小时结算一次
+    today = payload.get("today_income") or {}
+    paid_7d: float | None = None
+    try:
+        days = income_days(client, int(time.time() * 1000))
+        paid_7d = round(-sum(d.funding for d in list(days.values())[-7:]), 4)  # income 记负数=付出
+    except Exception:
+        paid_7d = None
+    return {
+        "items": items,
+        "cost_8h_usdt": round(total8, 4),
+        "cost_day_usdt": round(day, 4),
+        "cost_day_pct_equity": round(day / equity * 100, 3) if equity else None,
+        "annual_pct_equity": round(day / equity * 365 * 100, 1) if equity else None,
+        "paid_today_usdt": None if today.get("funding") is None else round(-float(today["funding"]), 4),
+        "paid_7d_usdt": paid_7d,
+        "source": "binance:/fapi/v1/premiumIndex + /fapi/v1/income",
+    }
 
 
 def append_live_equity(equity_usdt: float, available_usdt: Any = None) -> None:
@@ -1466,6 +1560,7 @@ async def lifespan(_app: FastAPI):
     talk = asyncio.create_task(bot_loop())
     live_card = asyncio.create_task(live_card_loop())
     live_auto = asyncio.create_task(live_auto_loop())
+    live_pending = asyncio.create_task(live_pending_loop())
     try:
         yield
     finally:
@@ -1475,6 +1570,7 @@ async def lifespan(_app: FastAPI):
         talk.cancel()
         live_card.cancel()
         live_auto.cancel()
+        live_pending.cancel()
         with suppress(asyncio.CancelledError):
             await task
         with suppress(asyncio.CancelledError):
@@ -1487,6 +1583,8 @@ async def lifespan(_app: FastAPI):
             await live_card
         with suppress(asyncio.CancelledError):
             await live_auto
+        with suppress(asyncio.CancelledError):
+            await live_pending
         HUB.loop = None
 
 
@@ -4030,7 +4128,22 @@ def live_auto_tick() -> dict[str, Any]:
                 continue
         try:
             mark = client.mark_price(symbol)
-            lev = min(broker.leverage(symbol), float(lim["max_leverage"]))
+            cap = float(lim["max_leverage"])
+            ex_lev = broker.leverage(symbol)
+            lev = min(ex_lev, cap)
+            # 交易所杠杆高于本地硬顶时必须先压下来：名义按 lev 算，交易所却按 ex_lev
+            # 收保证金，强平价会跑到止损之前（ETHUSDT 150x 被强平实测过）。
+            if ex_lev > cap and symbol not in held:
+                try:
+                    lev = set_leverage(client, symbol, int(cap))
+                except Exception as exc:
+                    result["errors"].append(f"{symbol} 设置杠杆失败：{_short(exchange_error(exc))}")
+                    continue
+                if lev <= 0 or lev > cap:
+                    result["errors"].append(
+                        f"{symbol} 交易所杠杆 {lev:g}x 仍高于上限 {cap:g}x，跳过不建仓"
+                    )
+                    continue
             budget = min(float(lim["max_order_margin"]), deficit, free, daily_left)
             if budget <= 0.05:
                 continue
@@ -4057,6 +4170,46 @@ def live_auto_tick() -> dict[str, Any]:
             # 兜底：取整后名义仍可能超单笔上限（步长粗的标的），这里再卡一次
             if qty * mark / max(lev, 1.0) > float(lim["max_order_margin"]) + 1e-9:
                 result["skipped"] = f"{symbol} 一个最小步长就超过单笔保证金上限 {lim['max_order_margin']} USDT"
+                continue
+            # 逆势限价进场：方向不变，价格不回来就不成交（GTX 只做挂单方，不打穿追价）
+            el = lim["entry_limit"]
+            if el["enabled"]:
+                pending = _pending_load()
+                if any(str(p.get("symbol")) == symbol for p in pending):
+                    continue  # 同一标的已有在途挂单，等它成交或超时
+                off = float(el["offset_atr"]) * float(target.get("atr_pct") or 0.0) * mark
+                px = round_price(client, symbol, mark - off if side == "BUY" else mark + off)
+                if px <= 0:
+                    continue
+                try:
+                    rec = broker.place_market_order(
+                        symbol, side, qty, f"{symbol}:{side}", gate=gate, origin="auto",
+                        leverage=lev, limit_price=px,
+                    )
+                except TradeRejected as exc:
+                    result["errors"].append(f"{symbol} 限价挂单被拒：{exc}")
+                    continue
+                pending.append({
+                    "ts_ms": int(rec.get("ts_ms") or time.time() * 1000),
+                    "symbol": symbol,
+                    "side": side,
+                    "qty": qty,
+                    "limit_price": px,
+                    "mark_price": mark,
+                    "order_id": (rec.get("exchange_response") or {}).get("orderId"),
+                })
+                _pending_save(pending)
+                result["placed"].append({
+                    "symbol": symbol, "side": side, "qty": qty, "pending_price": px,
+                    "note": "逆势限价挂单，成交后才挂 SL/TP",
+                })
+                if NOTIFIER.available():
+                    NOTIFIER.send(
+                        "**模型挂单，等价格回撤**\n"
+                        f"· {symbol} {side} {qty:g} 限价 {px:g}（标记 {mark:g}，偏移 {el['offset_atr']}×ATR）\n"
+                        f"· {int(float(el['ttl_s']) // 60)} 分钟内不成交就撤单；成交后才补 SL/TP",
+                        "live_auto", _live_event_chat(),
+                    )
                 continue
             record = broker.place_market_order(
                 symbol, side, qty, f"{symbol}:{side}", gate=gate, origin="auto", leverage=lev,
@@ -4110,6 +4263,106 @@ async def live_auto_loop() -> None:
             await asyncio.to_thread(live_auto_tick)
         except Exception as exc:  # 自动开仓不能把整个事件循环带崩
             _append_log(LIVE_AUTO_LOG, {"ts_ms": int(time.time() * 1000), "error": f"{type(exc).__name__}: {exc}"})
+
+
+def live_pending_tick() -> dict[str, Any]:
+    """在途限价单巡检：成交则补挂 SL/TP，超时则撤单（部分成交先撤余量再补保护）。"""
+    rows = _pending_load()
+    result: dict[str, Any] = {
+        "ts_ms": int(time.time() * 1000), "checked": 0, "filled": [], "cancelled": [], "errors": [],
+    }
+    if not rows:
+        return result
+    lim = _live_limits()
+    ttl_ms = float(lim["entry_limit"]["ttl_s"]) * 1000
+    try:
+        client = new_client()
+    except Exception as exc:
+        result["errors"].append(f"无密钥：{type(exc).__name__}")
+        _append_log(PENDING_LOG, result)
+        return result
+
+    def _protect(row: dict[str, Any], price: float) -> dict[str, Any]:
+        try:
+            return _auto_protective(client, str(row.get("symbol")), str(row.get("side")), price)
+        except Exception as exc:
+            result["errors"].append(
+                f"{row.get('symbol')} 补保护单失败：{_short(exchange_error(exc), 100)}"
+            )
+            return {"sl": None, "tp": None, "failed": ["保护单未挂"]}
+
+    keep: list[dict[str, Any]] = []
+    for p in rows:
+        symbol = str(p.get("symbol") or "")
+        oid = p.get("order_id")
+        if not symbol or oid is None:
+            continue
+        result["checked"] += 1
+        try:
+            rec = client.signed_get("/fapi/v1/order", {"symbol": symbol, "orderId": int(oid)})
+        except Exception as exc:
+            keep.append(p)
+            result["errors"].append(f"{symbol} 查单失败：{_short(exchange_error(exc), 80)}")
+            continue
+        status = str(rec.get("status") or "")
+        executed = float(rec.get("executedQty") or 0.0)
+        avg = float(rec.get("avgPrice") or 0.0) or float(p.get("limit_price") or 0.0)
+        timed_out = int(time.time() * 1000) - int(p.get("ts_ms") or 0) >= ttl_ms
+        if status == "FILLED":
+            protective = _protect(p, avg)
+            result["filled"].append(
+                {"symbol": symbol, "qty": executed, "price": avg, "protection": protective}
+            )
+            continue
+        if status in ("CANCELED", "EXPIRED", "REJECTED"):
+            result["cancelled"].append({"symbol": symbol, "status": status, "executed": executed})
+            if executed > 0:
+                protective = _protect(p, avg)
+                result["filled"].append(
+                    {"symbol": symbol, "qty": executed, "price": avg, "protection": protective}
+                )
+            continue
+        if timed_out:
+            try:
+                client.signed_delete("/fapi/v1/order", {"symbol": symbol, "orderId": int(oid)})
+            except Exception as exc:
+                keep.append(p)
+                result["errors"].append(f"{symbol} 撤单失败：{_short(exchange_error(exc), 80)}")
+                continue
+            result["cancelled"].append({"symbol": symbol, "status": "TTL", "executed": executed})
+            if executed > 0:
+                protective = _protect(p, avg)
+                result["filled"].append(
+                    {"symbol": symbol, "qty": executed, "price": avg, "protection": protective}
+                )
+            continue
+        keep.append(p)
+
+    _pending_save(keep)
+    if result["filled"] or result["cancelled"]:
+        lines = []
+        for f in result["filled"]:
+            prot = f.get("protection") or {}
+            sl = (prot.get("sl") or {}).get("trigger")
+            tp = (prot.get("tp") or {}).get("trigger")
+            lines.append(f"· {f['symbol']} 成交 {f['qty']:g} @ {f['price']:g} · SL {sl} / TP {tp}")
+        for c in result["cancelled"]:
+            lines.append(f"· {c['symbol']} 撤单（{c['status']}，已成交 {c['executed']:g}）")
+        if NOTIFIER.available():
+            NOTIFIER.send("**限价挂单结果**\n" + "\n".join(lines), "live_auto", _live_event_chat())
+    _append_log(PENDING_LOG, result)
+    return result
+
+
+async def live_pending_loop() -> None:
+    while True:
+        await asyncio.sleep(10)
+        try:
+            if not _pending_load():
+                continue
+            await asyncio.to_thread(live_pending_tick)
+        except Exception as exc:  # 挂单巡检不能把事件循环带崩
+            _append_log(PENDING_LOG, {"ts_ms": int(time.time() * 1000), "error": f"{type(exc).__name__}: {exc}"})
 
 
 async def live_watch_tick() -> None:

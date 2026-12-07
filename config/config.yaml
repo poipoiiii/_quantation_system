@@ -129,7 +129,8 @@ universe:
   # data/processed/1h/，只有 feat_lowvol_20 与 high/low/close 四列。
   tradable:
     - TQQQUSDT     # 三倍做多纳斯达克100 ETF（币安 UM 合约），数据由 REST 落到 processed/1h
-    - XAUUSDT
+    - ETHUSDT      # 2026-12-06 顶替 XAUUSDT：黄金日内波动太小，1R 长期走不到阶梯
+    # XAUUSDT 已移出：波动太小，10 USDT 账户上 1.5×ATR 的 1R 只有几美分，规则基本走不动。
     # BTCUSDT 已移出：交易所最小名义 50 USDT，一手（0.002）就是 88.56 名义 / 8.86 保证金，
     # 单笔 1R 风险 ≈ 5 USDT = 10 USDT 账户的 50%，远超组合 35% 的风控预算。
   freqs:
@@ -251,18 +252,23 @@ notify:
 # 实盘额度（src/web/trading.py 的 LiveBroker）：保证金口径，可自行修改
 # 名义 = 保证金 × 交易所杠杆；10 USDT 账户按 90% 投入 + 10% 缓冲设计。
 live_limits:
-  max_order_margin: 4.5     # 单笔保证金上限（USDT）；10x 下约 45 USDT 名义。
+  max_order_margin: 4.5     # 单笔保证金上限（USDT）；12x 下约 54 USDT 名义。
                             # 不能低于 4.47：BTCUSDT 一个最小步长（0.001）就是 44.68 名义 ÷ 10
   max_daily_margin: 10.0    # 同时占用保证金上限（USDT）：按持仓实时占用算，平仓即释放，
                             # 当天可以反复周转；「当天累计开出多少」只进复盘，不再卡下单
   max_orders_per_minute: 3
-  max_leverage: 10          # 杠杆硬顶；模型按 1/(2×止损距离) 反推后取小
+  max_leverage: 12          # 杠杆硬顶；模型按 1/(2×止损距离) 反推后取小（交易所侧设 <12 时以交易所为准）
   margin_target_pct: 0.90   # 目标保证金 = 90% × 钱包余额，留 10% 给手续费与滑点
-  max_positions: 2          # 同时持有的标的数上限（白名单只剩 2 个，90% 保证金对半分配）
+  max_positions: 2          # 同时持有的标的数上限（白名单剩 ETH/TQQQ，90% 保证金对半分配）
   auto_open: true           # 模型自动开仓；仍需 .env 里 LIVE_TRADING_ENABLED=1
   auto_interval_s: 300      # 自动开仓检查间隔（秒）
   reopen_cooldown_s: 900    # 同一标的平仓后多少秒内不允许重开；0 = 不冷却
                             # 拦的是「止损离场 → 同一小时立刻反手重开」的连续 1R 亏损
+  # 逆势限价进场（app.live_auto_tick / live_pending_tick）：方向由因子决定，价格由挂单等
+  entry_limit:
+    enabled: true
+    offset_atr: 0.5         # 做多挂 mid − 0.5×ATR，做空挂 mid + 0.5×ATR；GTX 只做挂单方
+    ttl_s: 3600             # 1 小时不成交就撤单，不追价
   # 保本止损（app._breakeven_tick，挂在 5 分钟巡检拍上）
   breakeven_enabled: true
   breakeven_trigger_r: 0.8  # 浮盈到 0.8R 就把止损抬到开仓价（含手续费缓冲）
@@ -290,7 +296,7 @@ news:
   # 外部数据源（agents.md §3）：飞书群里机器人发的新闻摘要，转为 K 线事件特征
   # 读取走 lark-cli 用户身份，本文件不放任何密钥或令牌
   provider: feishu
-  chat_id: ""                # oc_xxx；用 `lark-cli im +chat-search --query 币圈` 查出来填这里
+  chat_id: "oc_c5fe138b6821bc46fb32575cc2288535"   # 「币圈赛博蝈蝈」群；用 `lark-cli im +chat-search --query 币圈` 可复查
   senders:                   # 只采信这些发送者（名字或 open_id）；留空 = 全群入库
     - 田所浩二
   overlap_hours: 36          # 增量回看窗口：补回被编辑或延迟推送的旧消息

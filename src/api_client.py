@@ -250,6 +250,20 @@ class BinanceFuturesClient:
                 continue
         return out
 
+    def funding_rates(self) -> dict[str, float]:
+        """当前资金费率（每 8 小时，小数形式）：不带 symbol 的 premiumIndex（weight=10）。"""
+        data = self._request("GET", "/fapi/v1/premiumIndex").json()
+        out: dict[str, float] = {}
+        for row in data if isinstance(data, list) else []:
+            symbol = str(row.get("symbol") or "").upper()
+            if not symbol:
+                continue
+            try:
+                out[symbol] = float(row["lastFundingRate"])
+            except (KeyError, TypeError, ValueError):
+                continue
+        return out
+
     def ticker_24h(self, symbol: str) -> dict:
         """单标的 24h 行情（公开端点，单标的 weight=1）。"""
         return self._request("GET", "/fapi/v1/ticker/24hr", params={"symbol": symbol}).json()

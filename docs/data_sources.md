@@ -32,6 +32,7 @@
 - 持仓模式：双向（`dualSidePosition=true`）必须带 `positionSide`，`LiveBroker` 已在下单前查询模式并自动补齐。
 - 条件单：`STOP_MARKET` 在部分标的被拒 `-4120`，须走 `/fapi/v1/algoOrder`（`algoType=CONDITIONAL`/`triggerPrice`/`closePosition=true`）。实盘止损目前**没有**接入代码路径，手动挂单落 `data/live/` 之外的交易所侧。
 - 最小名义：5 USDT 叠加 `stepSize`，下单量须按 stepSize 向上取整到首个 ≥5 名义。
+- 杠杆（2026-12-06 实测事故）：代码只读 `positionRisk` 的杠杆、从不设置交易所侧杠杆；ETHUSDT 在交易所是逐仓 150x，名义按 12x 算的 52.9 USDT 单子交易所只收 0.35 保证金，强平价离成本价 0.3%，止损（−4.8%）还没碰到就先被强平（52.9 USDT 名义单子亏 0.17）。现在 `live_auto_tick` 开仓前调 `/fapi/v1/leverage` 把杠杆压到 `live_limits.max_leverage`，设完回读校验，设不动或仍超限就跳过不建仓；已有持仓不被改动。
 
 ## 实盘保护单与巡检（2026-12-05 新增，接口口径待真钱实测确认）
 
