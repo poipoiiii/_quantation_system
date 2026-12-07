@@ -1,0 +1,272 @@
+{
+  "git_rev": "9e4f47a",
+  "model": "ridge",
+  "alpha": 1.0,
+  "label_col": "label_ret_24",
+  "n_symbols": 91,
+  "n_dates": 1619,
+  "date_start": "2022-01-01",
+  "date_end": "2026-06-07",
+  "holdout": {
+    "n_days": 180,
+    "start": "2026-06-10",
+    "end": "2026-12-06",
+    "note": "确认段不参与训练与评估，留给下一轮独立验证"
+  },
+  "n_rows": 163660,
+  "n_folds": 18,
+  "cfg": {
+    "train_days": 500,
+    "valid_days": 60,
+    "step_days": 60,
+    "embargo_days": 2,
+    "holdout_frac": 0.1
+  },
+  "feature_cols": [
+    "feat_log_ret_1",
+    "feat_log_ret_24",
+    "feat_zscore_20",
+    "feat_vol_20",
+    "feat_atr_pct_14",
+    "feat_wick_low_1",
+    "feat_dd_from_high_72",
+    "feat_rebound_from_low_24",
+    "feat_rsi_14",
+    "feat_bb_pos_20",
+    "feat_vol_ratio_20",
+    "feat_basis"
+  ],
+  "n_features": 12,
+  "model_oos": {
+    "n_days": 1080,
+    "ic_mean": 0.06934945723850852,
+    "ic_ir": 0.2937809794996302,
+    "ic_positive_ratio": 0.612037037037037
+  },
+  "model_train": {
+    "n_days": 1520,
+    "ic_mean": 0.0780752620808037,
+    "ic_ir": 0.3615473829568588,
+    "ic_positive_ratio": 0.6388157894736842
+  },
+  "baseline_lowvol_oos": {
+    "n_days": 1080,
+    "ic_mean": 0.06572239455342781,
+    "ic_ir": 0.22367445213434273,
+    "ic_positive_ratio": 0.5898148148148148
+  },
+  "overfit_gap": 0.008725804842295182,
+  "top_features": {
+    "feat_log_ret_24": 0.00925938616350655,
+    "feat_log_ret_1": 0.009145136812551018,
+    "feat_rsi_14": 0.009018779561857386,
+    "feat_vol_20": 0.008316212271046074,
+    "feat_atr_pct_14": 0.007720445855273195,
+    "feat_vol_ratio_20": 0.0072791757116862366,
+    "feat_rebound_from_low_24": 0.004438474683850134,
+    "feat_basis": 0.0033974068602257313,
+    "feat_bb_pos_20": 0.0028626577824659837,
+    "feat_zscore_20": 0.0028626577824456016
+  },
+  "holdout_eval": {
+    "n_days": 180,
+    "train_days": 1619,
+    "model": {
+      "n_days": 173,
+      "ic_mean": 0.08667307520901127,
+      "ic_ir": 0.3000276173503159,
+      "ic_positive_ratio": 0.630057803468208
+    },
+    "baseline": {
+      "n_days": 173,
+      "ic_mean": 0.08824389542024783,
+      "ic_ir": 0.2906186081253429,
+      "ic_positive_ratio": 0.6127167630057804
+    }
+  },
+  "passed": false,
+  "folds": [
+    {
+      "fold": 0,
+      "train_start": "2022-01-01",
+      "train_end": "2023-05-15",
+      "valid_start": "2023-05-18",
+      "valid_end": "2023-07-16",
+      "valid_ic_mean": 0.07504993674267654,
+      "n_valid_days": 60
+    },
+    {
+      "fold": 1,
+      "train_start": "2022-03-02",
+      "train_end": "2023-07-14",
+      "valid_start": "2023-07-17",
+      "valid_end": "2023-09-14",
+      "valid_ic_mean": 0.016944000117023593,
+      "n_valid_days": 60
+    },
+    {
+      "fold": 2,
+      "train_start": "2022-05-01",
+      "train_end": "2023-09-12",
+      "valid_start": "2023-09-15",
+      "valid_end": "2023-11-13",
+      "valid_ic_mean": 0.035083576393877394,
+      "n_valid_days": 60
+    },
+    {
+      "fold": 3,
+      "train_start": "2022-06-30",
+      "train_end": "2023-11-11",
+      "valid_start": "2023-11-14",
+      "valid_end": "2024-01-12",
+      "valid_ic_mean": 0.07011532295729837,
+      "n_valid_days": 60
+    },
+    {
+      "fold": 4,
+      "train_start": "2022-08-29",
+      "train_end": "2024-01-10",
+      "valid_start": "2024-01-13",
+      "valid_end": "2024-03-12",
+      "valid_ic_mean": 0.0485200273642685,
+      "n_valid_days": 60
+    },
+    {
+      "fold": 5,
+      "train_start": "2022-10-28",
+      "train_end": "2024-03-10",
+      "valid_start": "2024-03-13",
+      "valid_end": "2024-05-11",
+      "valid_ic_mean": 0.0647235714033449,
+      "n_valid_days": 60
+    },
+    {
+      "fold": 6,
+      "train_start": "2022-12-27",
+      "train_end": "2024-05-09",
+      "valid_start": "2024-05-12",
+      "valid_end": "2024-07-10",
+      "valid_ic_mean": 0.07442234817293344,
+      "n_valid_days": 60
+    },
+    {
+      "fold": 7,
+      "train_start": "2023-02-25",
+      "train_end": "2024-07-08",
+      "valid_start": "2024-07-11",
+      "valid_end": "2024-09-08",
+      "valid_ic_mean": 0.07814891918130275,
+      "n_valid_days": 60
+    },
+    {
+      "fold": 8,
+      "train_start": "2023-04-26",
+      "train_end": "2024-09-06",
+      "valid_start": "2024-09-09",
+      "valid_end": "2024-11-07",
+      "valid_ic_mean": 0.09442341190447799,
+      "n_valid_days": 60
+    },
+    {
+      "fold": 9,
+      "train_start": "2023-06-25",
+      "train_end": "2024-11-05",
+      "valid_start": "2024-11-08",
+      "valid_end": "2025-01-06",
+      "valid_ic_mean": 0.050569389334169226,
+      "n_valid_days": 60
+    },
+    {
+      "fold": 10,
+      "train_start": "2023-08-24",
+      "train_end": "2025-01-04",
+      "valid_start": "2025-01-07",
+      "valid_end": "2025-03-07",
+      "valid_ic_mean": 0.081124861947896,
+      "n_valid_days": 60
+    },
+    {
+      "fold": 11,
+      "train_start": "2023-10-23",
+      "train_end": "2025-03-05",
+      "valid_start": "2025-03-08",
+      "valid_end": "2025-05-06",
+      "valid_ic_mean": 0.05635761465731662,
+      "n_valid_days": 60
+    },
+    {
+      "fold": 12,
+      "train_start": "2023-12-22",
+      "train_end": "2025-05-04",
+      "valid_start": "2025-05-07",
+      "valid_end": "2025-07-05",
+      "valid_ic_mean": 0.09594119099403962,
+      "n_valid_days": 60
+    },
+    {
+      "fold": 13,
+      "train_start": "2024-02-20",
+      "train_end": "2025-07-03",
+      "valid_start": "2025-07-06",
+      "valid_end": "2025-09-03",
+      "valid_ic_mean": 0.04594906175124048,
+      "n_valid_days": 60
+    },
+    {
+      "fold": 14,
+      "train_start": "2024-04-20",
+      "train_end": "2025-09-01",
+      "valid_start": "2025-09-04",
+      "valid_end": "2025-11-02",
+      "valid_ic_mean": 0.033693936747922586,
+      "n_valid_days": 60
+    },
+    {
+      "fold": 15,
+      "train_start": "2024-06-19",
+      "train_end": "2025-10-31",
+      "valid_start": "2025-11-03",
+      "valid_end": "2026-01-01",
+      "valid_ic_mean": 0.09695807206409696,
+      "n_valid_days": 60
+    },
+    {
+      "fold": 16,
+      "train_start": "2024-08-18",
+      "train_end": "2025-12-30",
+      "valid_start": "2026-01-02",
+      "valid_end": "2026-03-02",
+      "valid_ic_mean": 0.15707030479353115,
+      "n_valid_days": 60
+    },
+    {
+      "fold": 17,
+      "train_start": "2024-10-17",
+      "train_end": "2026-02-28",
+      "valid_start": "2026-03-03",
+      "valid_end": "2026-05-01",
+      "valid_ic_mean": 0.0731946837657371,
+      "n_valid_days": 60
+    }
+  ],
+  "dropped_features": {
+    "feat_fund_last": "资金费类噪声",
+    "feat_fund_cum_24h": "资金费类噪声",
+    "feat_fund_mean_24h": "资金费类噪声",
+    "feat_fund_crowd_24h": "资金费类噪声",
+    "feat_fund_zscore_30d": "资金费类噪声",
+    "feat_rev_24": "镜像/高度冗余",
+    "feat_lowvol_20": "镜像/高度冗余",
+    "feat_basis_z30d": "镜像/高度冗余",
+    "feat_basis_inv": "镜像/高度冗余",
+    "feat_oi_chg_1h": "标的覆盖率 22% < 80%",
+    "feat_oi_chg_24h": "标的覆盖率 25% < 80%",
+    "feat_news_cnt_6h": "标的覆盖率 1% < 80%",
+    "feat_news_cnt_24h": "标的覆盖率 1% < 80%",
+    "feat_news_headline_cnt_24h": "标的覆盖率 1% < 80%",
+    "feat_news_macro_cnt_24h": "标的覆盖率 1% < 80%",
+    "feat_news_high_impact_24h": "标的覆盖率 1% < 80%",
+    "feat_news_minutes_since_last": "标的覆盖率 1% < 80%",
+    "feat_news_surprise_last": "标的覆盖率 0% < 80%"
+  }
+}

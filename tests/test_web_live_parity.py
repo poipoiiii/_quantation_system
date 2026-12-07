@@ -258,8 +258,9 @@ class TestLiveRisk:
         one = {"positions": [{"symbol": "BTCUSDT", "unrealized_usdt": 0.2}]}
         assert _pnl_alert(one, cfg) is None  # 第一拍只建基准
         two = {"positions": [{"symbol": "BTCUSDT", "unrealized_usdt": 1.4}]}
-        text = _pnl_alert(two, cfg)
-        assert text is not None and "+1.20" in text
+        card = _pnl_alert(two, cfg)
+        # 提醒已改成飞书卡片，按整卡文本比对，避免绑定具体元素结构
+        assert card is not None and "+1.20" in str(card)
         # 持仓集合变了：只重置基准，不推「变化」
         other = {"positions": [{"symbol": "ETHUSDT", "unrealized_usdt": 9.0}]}
         assert _pnl_alert(other, cfg) is None

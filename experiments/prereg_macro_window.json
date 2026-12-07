@@ -1,0 +1,23 @@
+{
+  "registered_at": "2026-12-07",
+  "author": "poi大王 + AI",
+  "hypothesis": "宏观数据发布日（非农/失业率/时薪/CPI/PCE，FRED PIT 发布时间）的截面多空组合波动高于非发布日，而方向性收益并无优势；把发布日从组合中剔除（等价于当天不持仓/降暴露）能提高全期净夏普。",
+  "motivation": "群新闻仅 13.7 天、且是市场级特征，无法进截面训练；macro_events 有 2015 年至今 689 条 PIT 发布，是唯一可用的长历史事件源。",
+  "data": {
+    "events": "data/processed/news/macro_events.parquet（kind=macro_release，5 个指标，available_at_ms 为发布日 23:59:59.999 UTC，日级精度）",
+    "bars": "data/processed/1h 的 92 个标的",
+    "portfolio": "feat_lowvol_20 前 40% 多 / 后 40% 空，日频非重叠，名义 1.0，单边成本 7bps"
+  },
+  "test": {
+    "event_day": "available_at_ms 所在 UTC 日期",
+    "metrics": ["发布日 vs 非发布日的 |收益| 均值", "发布日 vs 非发布日的组合均值收益", "全期夏普 vs 剔除发布日后的夏普（训练段与确认段分开）"],
+    "subgroups": ["全部宏观事件", "仅 CPI+非农"]
+  },
+  "primary_metric": "剔除全部发布日后，确认段净夏普提升 >= 0.15，且训练段同向",
+  "decision": "PASS → 单独预登记把「发布日不持仓」做进模拟盘节拍；FAIL → 放弃事件窗口过滤",
+  "known_limits": [
+    "发布时间只有日级精度（23:59:59.999 UTC），无法区分盘中 13:30 UTC 的真实发布时点",
+    "无 forecast 字段（全为 NaN），无法构造 surprise",
+    "事件日剔除会损失约 60 天/年的暴露，收益下降本身就是代价"
+  ]
+}

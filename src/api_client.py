@@ -18,7 +18,7 @@ import os
 import random
 import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pandas as pd
 import requests
@@ -67,15 +67,33 @@ class BinanceFuturesClient:
         self._time_offset_ms: int | None = None
 
     @classmethod
-    def from_env(cls, env_file: str | None = None) -> "BinanceFuturesClient":
+    def from_env(
+        cls,
+        env_file: str | None = None,
+        *,
+        max_retries: int | None = None,
+        timeout_s: int | None = None,
+    ) -> "BinanceFuturesClient":
+        """从 .env 读密钥与网络配置；可覆盖重试次数与超时。
+
+        账户余额这类高频只读查询必须能快速失败：默认 5 次重试 × 15 秒会让一次
+        网络抖动卡住调用方 75 秒，而看板 2 秒一拍，卡住的代价远大于少几拍数据。
+        """
         if load_dotenv is not None:
             load_dotenv(env_file)  # 显式 None 时读 cwd 下的 .env
-        return cls(BinanceConfig(
+        cfg = BinanceConfig(
             api_key=os.environ.get("BINANCE_API_KEY", ""),
             api_secret=os.environ.get("BINANCE_API_SECRET", ""),
             base_url=os.environ.get("BINANCE_BASE_URL", "https://fapi.binance.com"),
             proxy=os.environ.get("BINANCE_PROXY", ""),
-        ))
+        )
+        if max_retries is not None or timeout_s is not None:
+            cfg = replace(
+                cfg,
+                max_retries=cfg.max_retries if max_retries is None else max_retries,
+                timeout_s=cfg.timeout_s if timeout_s is None else timeout_s,
+            )
+        return cls(cfg)
 
     # ---- 基础请求 -----------------------------------------------------------
 

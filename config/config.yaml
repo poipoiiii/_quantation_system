@@ -159,6 +159,19 @@ signal:
   # 40%~60% 之间不产生新判断——已有仓位维持原方向，空仓标的不进场。
   rank_enter_pct: 0.40
   rank_exit_pct: 0.60
+  # 方向改由 24 根动量决定（feat_log_ret_24），波动率只决定排名与选池，不再决定多空。
+  # 旧逻辑「排名后半做空」等于按波动率开空：TQQQ 因近期波动放大被排到后半而吃空单，
+  # 而波动放大常发生在下跌末端，结果是在低点继续加空。
+  # 阈值用绝对值：24 根涨跌超过它才给方向，往回落到阈值内时维持原方向，空仓则不开新仓。
+  mom_enter_pct: 0.01
+  # 按标的覆盖 ATR 倍数，不写则沿用上面的全局值。
+  # 同一个倍数在不同标的上代表完全不同的难度：TQQQ 是美股合约，1h ATR 只有 1.27%，
+  # 5×ATR 的止盈要跌 6.38%，24 根内仅 29% 概率触及（实测），等于七成单子等不到止盈；
+  # 2.5×ATR 把触发率提到约 55%。BTC 等加密标的波动大，维持 5.0 不动。
+  symbol_overrides:
+    TQQQUSDT:
+      sl_atr_mult: 1.5
+      tp_atr_mult: 2.5
 
 # 仓位驱动（src/web/app.py 驱动层）。驱动只决定「何时算」，算什么是唯一的幂等对齐。
 # 传感器注册在 app.py 的 DRIVERS；后续加轨（K 线收盘 / 资金费结算 / 净值回撤）
@@ -238,9 +251,11 @@ notify:
                              # 留空 = 只落盘 data/paper/notify.jsonl，不推送。
   identity: bot              # lark-cli --as：bot | user
   min_interval_s: 60         # 合并窗口：同一标的连续动作不会逐条刷屏
-  heartbeat_s: 3600          # 定时摘要：每小时一条（模拟盘 + 实盘），发「仓位异动」；0 = 关闭
+  heartbeat_s: 3600          # 定时摘要：每小时一条；实盘卡发「仓位异动」，模拟盘卡发 paper_chat_id
   every_tick: false           # 逐拍体检：每次对齐判断都推一条（60 秒一条）；false 只推有动作的拍
   public_url: "http://poipoiii.cn:18600"   # frp 暴露的看板地址，卡片底部附「打开完整看板」按钮；留空则不附
+  paper_chat_id: "oc_eab8dfc4776caa18d8e3d9c13891e87e"   # 「Quanty 模拟盘」群（bot 建、bot 即群主）：仓位驱动/逐拍体检/模拟盘摘要都发这里
+                             # 留空 = 退回上面的 chat_id（不丢消息，但会和实盘混在一起）
   detail_chat_id: "oc_582eaebcf39081906727ff2cce1b4520"   # 「仓位详情」群：只发按需卡片，不接定时
   detail_interval_s: 30      # python -m src.web.card --every 省略时的默认重绘间隔（秒）
   bot_listen: true           # 常驻监听：群里 @砂糖子 或发「仓位/持仓/详情/卡片」就回一张
@@ -262,17 +277,30 @@ live_limits:
   max_positions: 2          # 同时持有的标的数上限（白名单剩 ETH/TQQQ，90% 保证金对半分配）
   auto_open: true           # 模型自动开仓；仍需 .env 里 LIVE_TRADING_ENABLED=1
   auto_interval_s: 300      # 自动开仓检查间隔（秒）
-  reopen_cooldown_s: 900    # 同一标的平仓后多少秒内不允许重开；0 = 不冷却
+  reopen_cooldown_s: 10    # 同一标的平仓后多少秒内不允许重开；0 = 不冷却
+                            # 900 会把手动平仓也一起锁 15 分钟，系统分不清主动决策与被动止损；
+                            # 120 只挡「平完立刻反向追」，不挡正常进场
                             # 拦的是「止损离场 → 同一小时立刻反手重开」的连续 1R 亏损
   # 逆势限价进场（app.live_auto_tick / live_pending_tick）：方向由因子决定，价格由挂单等
   entry_limit:
     enabled: true
     offset_atr: 0.5         # 做多挂 mid − 0.5×ATR，做空挂 mid + 0.5×ATR；GTX 只做挂单方
-    ttl_s: 3600             # 1 小时不成交就撤单，不追价
+    ttl_s: 300              # 5 分钟不成交就撤单，不追价
+                            # 挂单是「等回撤再进」，等太久等于拿过期信号去成交：
+                            # 新闻与截面排名的时效性在 1 小时内早就变了
   # 保本止损（app._breakeven_tick，挂在 5 分钟巡检拍上）
   breakeven_enabled: true
   breakeven_trigger_r: 0.8  # 浮盈到 0.8R 就把止损抬到开仓价（含手续费缓冲）
   breakeven_fee_buffer: 0.0011  # 保本价上浮 0.11%（双边 taker 0.1% + 一点滑点）
+
+# 权益目标止盈落袋（app._live_take_profit）：账户权益相对本轮基准涨到 target_pct
+# 就全平所有仓位。基准存在 data/live/take_profit.json，只在首次运行与每次落袋后重置，
+# 不逐拍跟随权益 —— 否则涨上去又跌回来时基准会被 pegged 在峰值，永远触发不了。
+live_take_profit:
+  enabled: true
+  target_pct: 0.10        # +10% 全平落袋
+  reset_on_flatten: true  # 平仓后把基准重置为平仓后的权益，开始下一轮
+  cooldown_s: 180        # 落袋后 3 分钟内不再开新仓，避开情绪化的追高
 
 # 实盘风险阈值告警（app._live_risk_items）：命中后推「仓位异动」群
 live_risk:

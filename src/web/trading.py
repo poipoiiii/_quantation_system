@@ -27,7 +27,10 @@ from src.api_client import BinanceFuturesClient
 
 # ---- 常量：额度上限写死在代码里，改额度必须改代码并重新启动，不能从请求传入 ----
 
-PAPER_START_CASH = 10_000.0          # 模拟盘初始现金（USDT）
+PAPER_START_CASH = 100.0             # 模拟盘初始现金（USDT）
+# 从 10000 降到 100：模拟盘存在的意义是给实盘当对照组，两边资金量级必须接近。
+# 用 10000 的模拟盘去对标 10 USDT 的实盘，胜率、手续费占比、单笔波动全都不同量级，
+# 比出来的差异没有信息量。实盘起始资金也将按 100 USDT 规划。
 PAPER_FEE_RATE = 0.0005              # 与币安 UM 吃单档同量级，仅用于演练
 MIN_ORDER_NOTIONAL = 5.0             # 币安 UM 最小名义价值（USDT）
 
@@ -152,8 +155,13 @@ class PaperLedger:
         state["updated_ms"] = _now_ms()
         _atomic_write(self.state_path, json.dumps(state, ensure_ascii=False, indent=2))
 
-    def reset(self, cash: float | None = None) -> dict[str, Any]:
-        """重置账本；cash 给定时以它作为起始现金（含峰值权益基准）。"""
+    def reset(self, cash: float | None = None, reason: str = "") -> dict[str, Any]:
+        """重置账本；cash 给定时以它作为起始现金（含峰值权益基准）。
+
+        reason 写进 RESET 流水，用来回答「这一轮为什么重开」。
+        没有它的时候，多次重置之后没人能说清每轮的起点和动机，
+        跨轮统计就没法解释——这正是模拟盘胜率长期不可信的一个来源。
+        """
         with _lock:
             state = self._default_state()
             if cash is not None and float(cash) > 0:
@@ -161,7 +169,12 @@ class PaperLedger:
                 state["start_cash_usdt"] = float(cash)
                 state["peak_equity"] = float(cash)
             self.save(state)
-            _append_jsonl(self.fills_path, {"ts_ms": _now_ms(), "event": "RESET", "cash_usdt": state["cash_usdt"]})
+            _append_jsonl(self.fills_path, {
+                "ts_ms": _now_ms(),
+                "event": "RESET",
+                "cash_usdt": state["cash_usdt"],
+                "reason": reason.strip(),
+            })
             return state
 
     # -- 撮合 ---------------------------------------------------------------

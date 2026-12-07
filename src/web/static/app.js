@@ -1275,7 +1275,10 @@ function bindPaper() {
   });
   $("#pp-reset").addEventListener("click", async () => {
     if (!window.confirm("重置模拟盘会把现金恢复到初始值，并清空持仓；成交底账保留一条重置记录。继续？")) return;
-    const res = await api("/api/paper/reset", { method: "POST" });
+    const reason = window.prompt("这一轮为什么重开？（写入流水，便于按轮统计）", "");
+    if (reason === null) return;
+    const qs = reason.trim() ? `?reason=${encodeURIComponent(reason.trim())}` : "";
+    const res = await api(`/api/paper/reset${qs}`, { method: "POST" });
     renderPaper(res.paper);
   });
 }
@@ -2177,7 +2180,7 @@ function applyBoardBook() {
   paper.hidden = isLive;
   live.hidden = !isLive;
   const sub = $("#bd-sub");
-  if (sub) sub.textContent = isLive ? "实盘 · 真钱 · 只读交易所" : "模拟盘 · 只读 · 与账本同源";
+  if (sub) sub.textContent = isLive ? "实盘" : "模拟盘";
   const board = $(".board");
   if (board) board.dataset.book = S.boardBook;
   $$(".bd-seg-btn").forEach((b) => {
