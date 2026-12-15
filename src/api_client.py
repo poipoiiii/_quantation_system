@@ -286,6 +286,18 @@ class BinanceFuturesClient:
         """单标的 24h 行情（公开端点，单标的 weight=1）。"""
         return self._request("GET", "/fapi/v1/ticker/24hr", params={"symbol": symbol}).json()
 
+    def exchange_info(self) -> dict:
+        """合约规格全量（weight=1）：标的类型 / 状态 / 计价币 / 基础币的唯一来源。"""
+        return self._request("GET", "/fapi/v1/exchangeInfo").json()
+
+    def ticker_24h_all(self) -> list[dict]:
+        """全市场 24h 行情（weight=40）：涨幅榜与成交额筛选只发这一次请求。
+
+        不做逐标的轮询——500+ 个标的逐个查是 500 倍 weight，整 IP 预算几分钟就会打满。
+        """
+        data = self._request("GET", "/fapi/v1/ticker/24hr").json()
+        return data if isinstance(data, list) else []
+
     def fetch_latest_klines(self, symbol: str, interval: str, limit: int = 240) -> pd.DataFrame:
         """单次请求取最近 N 根 K 线，供看板展示（不翻页、不拉长历史）。
 

@@ -128,9 +128,10 @@ universe:
   # 这些不在 92 个归档池里（上市晚于 2022-01 或非加密），数据由 REST 增量落到
   # data/processed/1h/，只有 feat_lowvol_20 与 high/low/close 四列。
   tradable:
-    - TQQQUSDT     # 三倍做多纳斯达克100 ETF（币安 UM 合约），数据由 REST 落到 processed/1h
     - ETHUSDT      # 2026-12-06 顶替 XAUUSDT：黄金日内波动太小，1R 长期走不到阶梯
     # XAUUSDT 已移出：波动太小，10 USDT 账户上 1.5×ATR 的 1R 只有几美分，规则基本走不动。
+    # TQQQUSDT 已移出：24 根动量常年在 ±1% 内，mom_enter_pct 几乎不触发；且它白占一个
+    # max_positions 槽位，把 ETH 的预算挤到 0.05 USDT，实际什么都开不出来。
     # BTCUSDT 已移出：交易所最小名义 50 USDT，一手（0.002）就是 88.56 名义 / 8.86 保证金，
     # 单笔 1R 风险 ≈ 5 USDT = 10 USDT 账户的 50%，远超组合 35% 的风控预算。
   freqs:
@@ -152,8 +153,9 @@ research:
 # 1R = sl_atr_mult × ATR；止盈必须比复核轨的 +3R 更远（tp/sl ≥ 4.5），
 # 否则 +2R 减半/+3R 清仓会在止盈整笔兑现之前永远走不到。
 signal:
-  sl_atr_mult: 1.5           # 1R = 1.5×ATR
-  tp_atr_mult: 5.0           # 止盈 = 5×ATR ≈ 3.3R，把阶梯让给复核轨
+  sl_atr_mult: 1.5           # 1R = 1.5×ATR。1.0 的止损等于 ETH 平均每根 K 线的波幅，实测 1~4 小时
+                             # 持仓的 4 笔胜率只有 25%（噪声扫单），放宽到 1.5 让正常波动不至于打掉
+  tp_atr_mult: 5.0           # 止盈 = 5×ATR ≈ 5R，把阶梯让给复核轨
   tp_widen_min_r: 0.05       # 外移止盈的最小幅度（R 的倍数）；小于它按噪声忽略，不刷动作/消息
   # 排名缓冲带（防来回翻仓）：进前 40% 才建多、掉出后 60% 才建空；
   # 40%~60% 之间不产生新判断——已有仓位维持原方向，空仓标的不进场。
@@ -163,7 +165,8 @@ signal:
   # 旧逻辑「排名后半做空」等于按波动率开空：TQQQ 因近期波动放大被排到后半而吃空单，
   # 而波动放大常发生在下跌末端，结果是在低点继续加空。
   # 阈值用绝对值：24 根涨跌超过它才给方向，往回落到阈值内时维持原方向，空仓则不开新仓。
-  mom_enter_pct: 0.01
+  mom_enter_pct: 0.03        # 24 根涨跌超过 3% 才给方向（原 1%）。实测 3 天 18 笔 = 每天 6 笔，
+                             # 手续费 0.51 是毛亏损的 109%，降换手是唯一不依赖方向预测的改善
   # 按标的覆盖 ATR 倍数，不写则沿用上面的全局值。
   # 同一个倍数在不同标的上代表完全不同的难度：TQQQ 是美股合约，1h ATR 只有 1.27%，
   # 5×ATR 的止盈要跌 6.38%，24 根内仅 29% 概率触及（实测），等于七成单子等不到止盈；
@@ -178,6 +181,8 @@ signal:
 # 只需注册一个新函数，主循环不用改。
 drive:
   tick_s: 60                 # 定时轨间隔：价格不动也按最新截面对齐一次
+  paper_auto: false          # 本地模型已停用：不再用因子截面自动重对齐模拟盘；
+                             # 跟随机器人后模拟盘只留守卫把已有仓位收尾
   active_tick_s: 30          # 活跃时段的对齐节拍（半分钟），只在量能达标时启用
   active_volume_ratio: 1.2   # 活跃判定：白名单最近 1h 量 ÷ 前 20 根均量 ≥ 1.2
   poll_s: 5                  # 采样/止损节拍（3-5 秒）：60 秒一轮在暴跌里会跌穿止损很深
@@ -202,7 +207,7 @@ guard:
 # 只管持仓层怎么落袋，不改截面排名——排名仍按每小时已收盘的 1h bar 更新（红线 5.2）。
 # R = |建仓价 - 建仓时止损价|，是这笔仓位愿意承担的一个风险单位。
 exit:
-  enabled: true
+  enabled: false             # 本地阶梯止盈已停用：平仓时机改由机器人的【平仓】播报决定
   eval_s: 60                 # 单标的复核间隔（秒）
   action_cooldown_s: 300     # 同标的两次动作的最小间隔，避免阈值附近反复下单
   ladder_r: [1.0, 2.0, 3.0]  # 阶梯：+1R 止损移到保本 → +2R 平 trim_fraction → +3R 清余仓
@@ -226,9 +231,9 @@ portfolio:
   peak_tolerance: 0.01         # 峰值抬升超过 1% 才落盘，避免每拍写 state.json
 
 # 入场消息面裁判（src/web/news_gate.py）：逐标的独立判断，只减半/拦截，不催单
-# 资讯先压缩留档到 data/meta/news_snapshot.json，再逐条按标的问 DeepSeek
+# 本地模型与 DeepSeek 判断已停用（follow.enabled=true），保留配置以便随时回退。
 news_gate:
-  enabled: true
+  enabled: false
   chat_id: "oc_c5fe138b6821bc46fb32575cc2288535"   # 「币圈赛博蝈蝈」群（外部群，poi 在群内）
   sender: "田所浩二"          # 只读这个机器人的播报；留空则读全群
   limit: 40
@@ -243,6 +248,152 @@ news_gate:
   block_above: 0.3            # 该标的得分 ≥ 此值 = 消息面偏多
   opposed_action: half        # 逆着消息面时：half = 半仓开（保分散度），block = 不开
   fail_open: true             # 取不到播报 / 模型报错 → 放行（宁可漏判，不可冻住）
+
+# 跟随机器人（src/web/follow.py + app.follow_tick）：本地模型已停用，
+# 实盘的建仓 / 加仓 / 减仓 / 清仓 / 移动止损全部由群里机器人「田所浩二」的卡片播报驱动。
+# 机器人所在的是外部群，只能用用户身份读（--as user），应用机器人读不到。
+follow:
+  enabled: true              # 跟随机器人（2026-12-15 恢复）
+  paper: false               # 模拟盘跟随停用（100 USDT 演练账本不再跟单、不再推摘要）
+  live: true                 # 实盘跟随：真钱账户，仅跟机器人【开仓/加仓/减仓/平仓/移动止损】
+  paper_margin: 30           # 模拟盘单笔保证金上限（USDT）；paper=false 时不生效
+  chat_id: "oc_c5fe138b6821bc46fb32575cc2288535"   # 「币圈赛博蝈蝈」群
+  sender: "田所浩二"          # 只认这个机器人；留空则整群都解析（不建议）
+  cli_path: 'C:\Users\USER\.trae-cn\plugins\trae-remote-official\lark\1.0.10\bin\lark-cli.exe'
+  limit: 50                  # 每次拉最近多少条；机器人约 1 条/分钟，3 秒轮询足够覆盖
+  poll_s: 3                  # 轮询间隔（秒）：时间优先，机器人发【开仓】后 3~6 秒内跟单
+  bootstrap_min: 150         # 首次启动回看分钟数：覆盖机器人 08:46 的 SOL 开仓（约 1 小时前）
+  max_age_s: 7200            # 播报超过 2 小时不追；2 小时内且未平仓的可补跟一次
+  leverage: 10               # 机器人常用逐仓杠杆；仍受 live_limits.max_leverage 封顶
+  reduce_fraction: 0.5       # 【减仓】没写比例时默认平掉一半
+  # 机器人【启动】播报里的风控参数（群里读不到时就先用这份，读到后自动覆盖并落盘）
+  profile:
+    risk_pct: 0.035          # 单笔风控 3.5%
+    daily_loss_pct: 0.075    # 日亏熔断 −7.5%（12-15 启动播报）
+    drawdown_pct: 0.25       # 回撤熔断 −25%（12-15 启动播报）
+    decision_bar: "4H"       # 每根 4H 收盘后决策（只做展示，执行仍按播报时间）
+    symbols: ["BTCUSDT", "ETHUSDT", "SOLUSDT", "DOGEUSDT"]
+
+# 山寨异动（src/web/altcoin.py）：24h 涨幅榜前 50 里抓 1m 放量突破，独立模拟盘账本。
+# 与低波动截面那套互不相干：不读 92 标的归档池，只读交易所实时 1m/5m K 线与 24h 榜单。
+# 当前跟随机器人与山寨异动同时在跑：follow 的额度只统计机器人标的的占用，
+# 山寨仓（如 NVDAUSDT）不占跟随额度，但会占用交易所可用保证金，跟随下单仍受可用余额约束。
+altcoin:
+  enabled: true
+  scan_s: 1                  # 选股扫描节拍：WS 行情下 1 秒；WS 断开自动退回 3 秒 REST
+  manage_s: 1                # 持仓巡检节拍：止损 / 0.3R 失效线 / 回撤离场每 1 秒判一次
+  manage_active_s: 1         # 高活跃收紧档；当前与 manage_s 相同，保留配置以便调
+  active_move_pct: 0.003     # 活跃判定阈值：任一持仓标记价相对上次巡检的变动
+  rank_s: 20                 # 涨幅榜刷新间隔（ticker/24hr 全量 weight=40，20 秒 ≈120 weight/分）
+  cooldown_s: 0              # 0 = 平仓后不冷却；同一根 1m 内只判一次，下一根可再进
+  notify_chat_id: ""         # 留空 = 用 notify.paper_chat_id（「Quanty 模拟盘」群）
+  universe:
+    top_n: 50                # 只看 24h 涨幅榜前 50
+    min_quote_volume: 5000000  # 24h 成交额门槛（USDT）：低于 5M 的盘口太薄，滑点吃掉利润
+    exclude: ["BTCUSDT", "ETHUSDT"]
+  alert:                     # 主升浪起爆提醒：只推飞书，不下单；用户手动执行
+    enabled: true
+    scan_s: 300              # 每 5 分钟扫一次（15m 收盘后）
+    timeframe: 15m           # 触发周期：15m 首次放量突破前 24h 最高
+    trend_timeframe: 1h      # 趋势周期：1h 收盘 > MA20 且 MA20 上行
+    ma_fast: 20
+    breakout_lookback_bars: 96  # 前 24 小时 = 96 根 15m，取最高
+    min_change_pct: 0.05     # 24h 涨幅太低没启动
+    max_change_pct: 0.50     # 已经涨疯的不接最后一棒
+    volume_lookback: 20
+    volume_ratio: 3.0        # 突破 K 线成交量 ≥ 前 20 根均量 ×3
+    max_distance_pct: 0.05   # 收盘距 MA20 超过 5% 等回踩，不追
+    stop_buffer_pct: 0.004   # 止损 = min(突破 K 低点, MA20) 再低 0.4%
+    max_stop_pct: 0.08       # 止损宽度超过 8% 不提醒（风险太大）
+    cooldown_s: 14400        # 同一标的 4 小时内只提醒一次
+    max_per_hour: 3          # 每小时最多 3 条，避免刷屏
+    max_cross_age_min: 20    # 只认刚收盘的 15m，运行中断后不补发旧信号
+    chat_id: ""              # 留空 = altcoin.notify_chat_id → paper_chat_id
+  trigger:
+    window: 1                # 相对前 1 根 1m 的涨幅
+    min_ret_pct: 0.015       # 该窗口涨幅 ≥ 1.5%
+    volume_ratio: 2.0        # 成交量 ≥ 前 20 根均量的 2 倍（原 3 倍偏严）
+    vol_lookback: 20         # 均量基准根数
+    breakout_lookback: 5     # 收盘价高于前 5 根最高（原 20 根太严，启动段常错过）
+    structure_bars: 3        # 最近 3 根已收盘 1m 的低点与收盘都要抬高（上升结构确认）
+    require_structure: true  # 关掉就回到只看涨幅/量比/前高
+    use_forming_bar: true    # 实盘触发读当前未收盘 1m 的实时累计值，抢在整分钟收盘前
+    context_10m:             # 10 分钟结构（币安无 10m 周期，用 1m 聚合）
+      enabled: false         # false = 只记录不拦截：下跌后的回抽拉升也允许进场
+      window: 10             # 最近 10 分钟
+      min_ret_pct: 0.01      # 10 分钟涨幅 ≥ 1%（仅在 enabled=true 时生效）
+      vol_ratio: 1.5         # 10 分钟量 ≥ 前 20 根均量的 1.5 倍
+      vol_lookback: 20
+  fast:                      # 5s 快速通道：逐笔聚合，抢在 1m 收盘前，用成交结构防诱多
+    enabled: true
+    bar_s: 5                 # 5 秒 bar（REST 兜底时自动禁用）
+    min_ret_pct: 0.0035      # 单根 5s 涨幅 ≥ 0.35%
+    cum_bars: 3              # 或最近 3 根累计
+    cum_ret_pct: 0.006       # 累计 ≥ 0.6%
+    cum_last_ret_pct: 0.00175  # 走累计路径时最后一根自己 ≥0.175%，防前面拉完最后一根横住
+    vol_lookback: 24         # 前 24 根 5s（2 分钟）作量能基准
+    vol_ratio: 3.0           # 量 ≥ 基准中位数的 3 倍
+    level_bars: 12           # 突破前 60 秒的 5s 最高价
+    buy_share_min: 0.60      # 最近两根 5s 主动买占比 ≥ 60%
+    max_trade_share: 0.25    # 单笔最大成交量 ≤ 窗口 25%（防一根鲸鱼拉盘）
+    hold_check_s: 15         # 入场 15 秒内跌回突破位 → 认定诱多，立即撤
+    one_m_filter: true       # 1m 方向过滤 + 结构门槛（必须同时是已确认的 1m 突破）
+    one_m_structure_bars: 3  # 最近 3 根 1m 低点/收盘抬高
+    one_m_breakout_bars: 5   # 1m 收盘站上前 5 根最高
+    one_m_ret_pct: 0.01      # 当前 1m 涨幅 ≥1% 才允许急拉进
+  entry:
+    max_slip_pct: 0.005      # 现价低于信号价超过 0.5% 就放弃这一笔，避免追在回抽上
+    min_impulse_ratio: 1.0   # 突破单：1m 涨幅 ÷ 止损宽度 ≥ 1，TAIKO 那种 0.43 直接拒
+    hold_check_s: 20         # 突破单入场 20 秒内跌回突破位下方 → 突破失守，立即撤
+  range:                     # 横盘区间波段：突破之外的第二条入场路径（只做多）
+    enabled: true
+    lookback_min: 60         # 用最近 60 分钟划定箱体
+    min_width_pct: 0.022     # 箱体太窄不值得做：<2.2% 一根 1m 噪音就能扫掉（SYN 1.75% 教训）
+    max_width_pct: 0.12      # 太宽说明不是横盘
+    touch_pct: 0.003         # 距上下沿 0.3% 内算触碰
+    min_touches: 2           # 上下沿各至少触碰 2 次
+    entry_zone: 0.15         # 现价落在区间底部 15% 才进
+    require_flat_floor: true # 下沿必须被 60 分钟窗口前后两段都踩过且没下移：下跌通道不接刀
+    require_flat_ceiling: true  # 上沿同样不能下移：下沿平、上沿降的下降三角不做多
+    confirm_1m: true         # 最近一根已收盘 1m 必须收阳并站上 5 根均线，止跌才进
+    stop_buffer_pct: 0.006   # 止损放在箱体下沿再低 0.6%（原 0.4% 被 1m 下影扫过）
+    tp_frac: 0.85            # 目标 = 下沿 + 85% 区间高度
+    time_stop_min: 1440      # 长线模式：区间单也最多扛 24 小时
+  ambush:                    # 埋伏：10% 权益做 1h 回踩；当前关闭，仓位留给短线两笔
+    enabled: false
+    margin_pct: 0.10         # 单笔保证金 = 权益 × 10%
+    max_positions: 1         # 最多 1 笔，独立于短线 2 笔（总上限 3）
+    scan_s: 300              # 5 分钟扫一次；没结构就空着
+    h1_limit: 120            # 取最近 120 根 1h
+    ma_period: 20            # 日线 / 1h 都用 MA20
+    slope_bars: 6            # 1h MA20 相比 6 小时前在上行
+    pullback_below_pct: 0.03 # 现价允许低于 1h MA20 3%（回踩带下沿）
+    pullback_above_pct: 0.01 # 现价允许高于 1h MA20 1%（回踩带上沿）
+    swing_lookback_h: 24     # 止损 = 最近 24 根 1h 最低
+    stop_buffer_pct: 0.005   # 结构低点再低 0.5%
+    max_sl_pct: 0.08         # 结构止损超过 8% 不进（那是崩了，不是回踩）
+    leverage: 3              # 中周期仓位只给 3x：10% 保证金 ≈ 30% 权益名义
+    stall_min: 60            # 60 分钟没走出 0.3R 才按「无波动」撤
+    time_stop_min: 240       # 4 小时没走起来就撤
+  risk:
+    max_positions: 2         # 同时最多 2 笔
+    risk_per_trade_pct: 0.10 # 试验阶段：单笔 1R ≤ 权益的 10%（0.3R 失效线通常先把实际亏损截在 ~3%）
+    margin_cap_pct: 0.45     # 单笔保证金 ≤ 权益的 45%
+    leverage: 8              # 杠杆上限；实际取 min(8, 1/(2×止损宽度))，保证强平距离 ≥ 2R
+    sl_atr_mult: 1.5         # 止损 = 1.5 × 5m ATR
+    atr_period: 14
+    min_sl_pct: 0.005        # 止损不小于 0.5%，避免 1m 噪声扫单
+    max_sl_pct: 0.05         # 止损超过 5% 说明波动失控，放弃这笔
+    tp_r: 0                  # 0 = 不设固定止盈：让利润奔跑，靠峰值回撤离场
+    be_r: 1.0                # 峰值到 +1R 启动跟踪止损
+    trail_r: 0.7             # 启动后从峰值回撤 0.7R 离场（唯一的止盈方式）
+    time_stop_min: 1440      # 长线模式：最多扛 24 小时，到点无论盈亏都走
+    stall_min: 5             # （已由 stall_enabled=false 关闭）5 分钟无波动离场
+    stall_r: 0.3             # 「没波动」的 R 阈值
+    fail_r: 0.3              # 失效线：跌破开仓价 0.3R 且最近一根已收盘 1m 收阴 → 立刻全平
+    fail_enabled: false      # 长线扛单：关闭 0.3R 失效，不在 1m 插针里被扫
+    stall_enabled: false     # 长线扛单：关闭 5 分钟无波动离场
+    max_loss_pct: 0.10       # 回到结构止损（1R ≈ 权益 10%），不再用 3% 线把止损提前截到噪声里
 
 # 仓位操作推送（src/web/notify.py，走 lark-cli，项目内零密钥）
 notify:
@@ -267,15 +418,16 @@ notify:
 # 实盘额度（src/web/trading.py 的 LiveBroker）：保证金口径，可自行修改
 # 名义 = 保证金 × 交易所杠杆；10 USDT 账户按 90% 投入 + 10% 缓冲设计。
 live_limits:
-  max_order_margin: 4.5     # 单笔保证金上限（USDT）；12x 下约 54 USDT 名义。
-                            # 不能低于 4.47：BTCUSDT 一个最小步长（0.001）就是 44.68 名义 ÷ 10
-  max_daily_margin: 10.0    # 同时占用保证金上限（USDT）：按持仓实时占用算，平仓即释放，
+  max_order_margin: 30.0    # 单笔保证金上限（USDT），只作绝对天花板：
+                            # 实际单笔预算 = min(本值, 90%×钱包, 日剩余)，30 USDT 钱包下约 27。
+                            # BTC 最小一手 0.002（≈99 名义，10x 约 9.9 保证金）远低于该上限。
+  max_daily_margin: 30.0    # 同时占用保证金上限（USDT）：按持仓实时占用算，平仓即释放，
                             # 当天可以反复周转；「当天累计开出多少」只进复盘，不再卡下单
   max_orders_per_minute: 3
-  max_leverage: 12          # 杠杆硬顶；模型按 1/(2×止损距离) 反推后取小（交易所侧设 <12 时以交易所为准）
+  max_leverage: 10          # 杠杆硬顶；跟随机器人固定 10x 逐仓，禁止调高
   margin_target_pct: 0.90   # 目标保证金 = 90% × 钱包余额，留 10% 给手续费与滑点
-  max_positions: 2          # 同时持有的标的数上限（白名单剩 ETH/TQQQ，90% 保证金对半分配）
-  auto_open: true           # 模型自动开仓；仍需 .env 里 LIVE_TRADING_ENABLED=1
+  max_positions: 1          # 只做 ETH，单标的全额分配；设成 2 会把 90% 保证金对半砍成两份
+  auto_open: false          # 本地模型自动开仓已停用（跟随机器人，见 follow 段）
   auto_interval_s: 300      # 自动开仓检查间隔（秒）
   reopen_cooldown_s: 10    # 同一标的平仓后多少秒内不允许重开；0 = 不冷却
                             # 900 会把手动平仓也一起锁 15 分钟，系统分不清主动决策与被动止损；
@@ -285,11 +437,28 @@ live_limits:
   entry_limit:
     enabled: true
     offset_atr: 0.5         # 做多挂 mid − 0.5×ATR，做空挂 mid + 0.5×ATR；GTX 只做挂单方
-    ttl_s: 300              # 5 分钟不成交就撤单，不追价
-                            # 挂单是「等回撤再进」，等太久等于拿过期信号去成交：
-                            # 新闻与截面排名的时效性在 1 小时内早就变了
+    ttl_s: 3600             # 1 小时（= 一根 K 线）不成交才撤单；决策频率已交给下方价格哨兵，
+                            # 5 分钟短 TTL 只会把挂单撤了、再按同一根 K 线重挂一遍
+    v_shape_only: true      # 只有 V 字（24 根涨跌幅超阈值）才挂单等回撤，其余直接市价
+    v_shape_abs_ret_24: 0.03  # 24 根涨跌幅绝对值 >= 3% 视为 V 字/倒 V；温和趋势下价格不回头，
+                              # 挂单只会 5 分钟一撤、反复错过进场
+  # 价格哨兵（app._sentinel_wake）：1h K 线没换、价格也没走到触发位时跳过完整决策，
+  # 只留 live_pending_tick 做撤单与补挂 SL/TP。避免「每 5 分钟用同一根 K 线重下一遍单」。
+  price_sentinel:
+    enabled: true
+    trigger_atr: 0.5        # 任一可交易标的相对上次决策位移动 ≥0.5×ATR 才唤醒决策
+  flip_confirm_bars: 2      # 反向信号连续 N 根 K 线才平仓；1 = 当拍就反手
+                            # 单根就翻向会在震荡里变成「平多→开空→再平空」的连续 1R 亏损
+                            # 方向变了要从 1 重新计数，同一根 K 线内不重复累加
+  # 单笔移动止盈（app._trail_tick）：看的是「该仓位未实现盈亏 / 保证金」，
+  # 和下面 live_take_profit 的「账户权益 / 基准」是两个口径。
+  # 单笔赚 40% 可能只让总权益涨 3%，整体止盈永远等不到，所以必须单独有这一层。
+  trail_profit:
+    enabled: false          # 跟随模式：移动止盈只认机器人的【移动止损】播报
+    activate_pct: 0.20      # 保证金浮盈达 20% 才启动追踪，避免刚开仓的小波动就被扫
+    drawdown_pct: 0.10      # 从峰值回撤 10 个百分点即全平落袋（40% → 30% 触发）
   # 保本止损（app._breakeven_tick，挂在 5 分钟巡检拍上）
-  breakeven_enabled: true
+  breakeven_enabled: false  # 跟随模式：止损只由机器人播报移动，本地不再抬价
   breakeven_trigger_r: 0.8  # 浮盈到 0.8R 就把止损抬到开仓价（含手续费缓冲）
   breakeven_fee_buffer: 0.0011  # 保本价上浮 0.11%（双边 taker 0.1% + 一点滑点）
 
@@ -297,7 +466,7 @@ live_limits:
 # 就全平所有仓位。基准存在 data/live/take_profit.json，只在首次运行与每次落袋后重置，
 # 不逐拍跟随权益 —— 否则涨上去又跌回来时基准会被 pegged 在峰值，永远触发不了。
 live_take_profit:
-  enabled: true
+  enabled: false          # 跟随模式：整体落袋由机器人【平仓】决定，本地不再按权益止盈
   target_pct: 0.10        # +10% 全平落袋
   reset_on_flatten: true  # 平仓后把基准重置为平仓后的权益，开始下一轮
   cooldown_s: 180        # 落袋后 3 分钟内不再开新仓，避开情绪化的追高
@@ -319,6 +488,13 @@ daily_review:
   hour_bj: 8                              # 北京时间整点触发，进程重启当天不会重复推
   chat_id: "oc_dd25b573304470ab93ff6f918323cc29"   # 群「持仓复盘」
   csv: "data/meta/daily_review.csv"        # 一行/天，同日重跑覆盖旧行
+
+# 远程投放（看板 #upload）：手机或公网浏览器把图片 / 视频传进本机
+# 目录不存在时页面直接标缺口，不自动创建；文件时间戳前缀 + 同名加序号，不覆盖旧文件
+upload:
+  dir: 'E:\Captures\rong\pic'
+  max_mb: 4096            # 单文件上限（按流式字节数判定，大视频边传边写盘）
+  recent: 24              # 「最近文件」列多少个
 
 news:
   # 外部数据源（agents.md §3）：飞书群里机器人发的新闻摘要，转为 K 线事件特征

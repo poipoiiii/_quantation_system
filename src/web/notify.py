@@ -989,11 +989,15 @@ def pct_bar(pct: Any, width: int = 10) -> str:
     return "█" * filled + "░" * (width - filled)
 
 
-def equity_chart(series: list[tuple[str, Any]], *, limit: int = 60) -> dict[str, Any] | None:
+def equity_chart(series: list[tuple[str, Any]], *, limit: int = 36) -> dict[str, Any] | None:
     """净值折线（卡片 JSON 1.0 的 chart 组件，客户端 7.1+）。
 
     series 是 [(标签, 数值)]；少于 2 个点返回 None，不画一条看不出趋势的假线。
-    chart_spec 只用 VChart 最基础的字段，避免不同客户端 VChart 版本差异导致整图失败。
+    两个必须显式关掉的默认项：
+    - 数据点标签：小账户权益几乎是一条水平线，点标签会全部叠在顶部（截图中那排
+      「5.87225.87225…」就是它），必须 label.visible=false；
+    - 0 基线：权益 30 USDT 时 0~30 的纵轴会把几美分的真实波动压成一条直线，
+      所以纵轴按数据范围收紧（min/max + 15% 留白）。
     """
     values: list[dict[str, Any]] = []
     for label, value in series[-limit:]:
@@ -1003,7 +1007,11 @@ def equity_chart(series: list[tuple[str, Any]], *, limit: int = 60) -> dict[str,
             continue
     if len(values) < 2:
         return None
-    up = values[-1]["y"] >= values[0]["y"]
+    nums = [v["y"] for v in values]
+    lo, hi = min(nums), max(nums)
+    span = hi - lo
+    pad = max(span * 0.25, abs(hi) * 0.0004, 1e-6)
+    up = nums[-1] >= nums[0]
     return {
         "tag": "chart",
         "aspect_ratio": "2:1",
@@ -1013,21 +1021,59 @@ def equity_chart(series: list[tuple[str, Any]], *, limit: int = 60) -> dict[str,
             "data": {"values": values},
             "xField": "x",
             "yField": "y",
-            "padding": 6,
+            "padding": {"top": 10, "right": 14, "bottom": 6, "left": 10},
             "line": {"style": {"stroke": "#2EA121" if up else "#F54A45", "lineWidth": 2}},
             "point": {"visible": False},
+            "label": {"visible": False},
             "legends": {"visible": False},
             "tooltip": {"visible": True},
+            "axes": [
+                {
+                    "orient": "left",
+                    "min": lo - pad,
+                    "max": hi + pad,
+                    "label": {
+                        "visible": True,
+                        "format": "#,##0.00",
+                        "style": {"fill": "#8A8F99", "fontSize": 10},
+                    },
+                    "grid": {
+                        "visible": True,
+                        "style": {"stroke": "#ECECEC", "lineDash": [4, 4]},
+                    },
+                    "domainLine": {"visible": False},
+                    "tick": {"visible": False},
+                },
+                {
+                    "orient": "bottom",
+                    "label": {
+                        "visible": True,
+                        "style": {"fill": "#8A8F99", "fontSize": 10},
+                    },
+                    "grid": {"visible": False},
+                    "domainLine": {"visible": False},
+                    "tick": {"visible": False},
+                },
+            ],
         },
     }
 
 
 def _equity_block(series: list[tuple[str, Any]], *, label: str = "净值走势") -> list[dict[str, Any]]:
-    """有图就发图，点太少（或客户端画不出）时退回一行字符走势。"""
+    """有图就发图；点太少时退回一行字符走势。图上方固定给一行起/高/低/现。"""
+    nums: list[float] = []
+    for _, value in series:
+        try:
+            nums.append(float(value))
+        except (TypeError, ValueError):
+            continue
     chart = equity_chart(series)
-    if chart is not None:
-        return [chart]
-    spark = sparkline([value for _, value in series])
+    if chart is not None and len(nums) >= 2:
+        summary = (
+            f"{label} 起 {nums[0]:.2f} / 高 {max(nums):.2f} / 低 {min(nums):.2f} / 现 {nums[-1]:.2f}"
+        )
+        return [_md(summary), chart]
+    spark = sparkline(nums)
     return [_md(f"{label} {spark}")] if spark else []
 
 

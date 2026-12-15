@@ -26,8 +26,8 @@
 
 ## 实盘额度（保证金口径，2026-12 用户决定放宽原「名义 20/50」硬闸）
 
-- `config.yaml → live_limits`：`max_order_margin=4.5`、`max_daily_margin=10`、`max_leverage=12`、`margin_target_pct=0.90`、`max_positions=2`。90% 是刻意留 10% 给手续费与滑点，不是"没用完"：满仓时两个标的大约各 4.5u 保证金，合计 ≈ 钱包的 85%。杠杆以交易所侧设置为准，`max_leverage` 只是硬顶（交易所设 10x 时这里写 12 也不会变 12x）。
-- 白名单（`universe.tradable`）：`ETHUSDT` / `TQQQUSDT`。XAUUSDT 已移出（波动太小，10 USDT 账户上 1.5×ATR 的 1R 只有几美分，阶梯基本走不动）；BTCUSDT 因最小名义 50 USDT 更早起就移出了。移出白名单后已有实仓不会被自动平掉，只能靠交易所侧 SL/TP 或人工处理。
+- `config.yaml → live_limits`：`max_order_margin=30`、`max_daily_margin=30`、`max_leverage=10`、`margin_target_pct=0.90`、`max_positions=1`。保证金上限只作天花板；手数按机器人「单笔 3.5%」风险定（权益×3.5% ÷ 止损距离），不足最小手取最小手。跟随机器人后标的由机器人播报决定（当前 BTCUSDT，不受 `universe.tradable` 限制）；杠杆固定 10x 逐仓。
+- BTCUSDT 最小名义 50 USDT、步长 0.001：现价 ~49.6k 时 0.001 只有 49.6 会被拒，真实最小一手是 0.002（≈99 名义，10x 约 9.9 保证金），所以单笔上限放到 12。
 - 换算：`保证金 = 名义 ÷ 交易所杠杆`，杠杆取 `leverage_map()`（`positionRisk`，按 base_url 缓存 60s），不是模型假设的倍数——交易所设的是 8× 就按 8× 算。
 - 老流水没有 `margin_usdt` 字段时按 `名义 ÷ 10` 折算（宁可少算，也不能换口径后把当天历史单当成压满）。
 - `state(open_margin=...)` 的 `today` 给三个数：`margin_usdt`（当日累计开出，只进复盘）、`open_margin_usdt`（当前占用，**额度闸唯一依据**）、`remaining_margin_usdt`（= 上限 − 占用）。前端只读后两个。
@@ -36,6 +36,7 @@
 - 资金费成本（`funding_snapshot`，2026-12-06）：`premiumIndex` 的 `lastFundingRate`（60 秒缓存，weight 10）按持仓名义加权，算出每 8h / 每天成本与占权益比例；已付金额取 `income` 流水的 `FUNDING_FEE`（今日 + 近 7 日）。符号约定：正数 = 净付出，负数 = 净收取（空头在正费率下收钱）。页面位置：实盘页「持仓成本」块 + 大屏 KPI「资金费」。**资金费按名义计，12x 下同一权益的名义敞口约 9–10 倍，年化成本会被同比放大。**
 
 ## 模型自动开仓（`live_auto_tick`，违反原「实盘不自动开仓」约束，用户明确要求）
+> 2026-12-10 起改为跟随机器人播报：`follow.enabled=true` 时本段逻辑直接跳过，`auto_open=false`。下面保留仅作回退说明。
 
 - 三重开关：`live_limits.auto_open` + `.env LIVE_TRADING_ENABLED=1` + 单笔/占用额度闸。任一不满足只记 `data/live/auto.jsonl` 并跳过。
 - 预算：`钱包 × 90% − 已占用保证金`，按剩余标的数均分，且不超过 `max_order_margin`；只用 `totalWalletBalance`，不含浮盈。

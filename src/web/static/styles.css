@@ -167,7 +167,7 @@ body {
 
 .rail-foot {
   margin-top: auto;
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 1.9;
   color: var(--ink-2);
   letter-spacing: 0.02em;
@@ -1028,6 +1028,101 @@ body.no-scroll { overflow: hidden; }
 }
 .bd-audit-row.bad .v { color: var(--bad); }
 
+/* ---- 远程投放（#upload） ----
+   沿用同一世界：虚线待核对区做投放口，投放进度走细线，最近文件按线规切格。 */
+
+.block-tools { display: flex; align-items: center; gap: 16px; }
+
+.dropzone {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0;
+  padding: 42px 24px;
+  font: inherit;
+  color: var(--ink);
+  text-align: center;
+  background: transparent;
+  border: 1px dashed var(--line-strong);
+  border-radius: 0;
+  cursor: pointer;
+}
+.dropzone:hover { border-color: var(--ink); }
+.dropzone:active { border-style: solid; background: color-mix(in srgb, var(--ink) 7%, var(--paper)); }
+.dropzone.is-hot {
+  border-style: solid;
+  border-color: var(--ink);
+  background: color-mix(in srgb, var(--ink) 4%, var(--paper));
+}
+.dz-icon {
+  width: 30px; height: 30px;
+  fill: none; stroke: var(--ink); stroke-width: 1.4;
+  stroke-linecap: round; stroke-linejoin: round;
+  transition: transform 90ms var(--step);
+}
+.dropzone.is-hot .dz-icon { transform: translateY(-3px); }
+.dz-title { margin-top: 12px; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+.dz-hint { margin-top: 5px; font-size: 11.5px; color: var(--ink-2); }
+.dz-hint .mono { color: var(--ink); }
+
+.up-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 132px 104px;
+  align-items: center;
+  gap: 6px 18px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+}
+.up-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.up-name .up-size { margin-left: 8px; font-family: var(--mono); font-size: 11px; color: var(--ink-2); }
+.up-track { height: 3px; background: var(--line); }
+.up-track i { display: block; width: 0; height: 3px; background: var(--ink); }
+.up-state { font-family: var(--mono); font-size: 11.5px; color: var(--ink-2); text-align: right; white-space: nowrap; }
+.up-row[data-state="done"] .up-track i { background: var(--ok); }
+.up-row[data-state="done"] .up-state { color: var(--ok); }
+.up-row[data-state="error"] .up-track i { background: var(--bad); }
+.up-row[data-state="error"] .up-state { color: var(--bad); }
+.up-err { grid-column: 1 / -1; font-size: 11px; color: var(--bad); }
+
+.up-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  border-top: 1px solid var(--line);
+  border-left: 1px solid var(--line);
+}
+.up-cell { border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); min-width: 0; }
+.up-cell a { display: block; text-decoration: none; color: inherit; }
+.up-shot { position: relative; aspect-ratio: 4 / 3; background: color-mix(in srgb, var(--ink) 4%, var(--paper)); }
+.up-shot img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.up-shot .placeholder {
+  height: 100%; display: grid; place-items: center;
+  font-family: var(--mono); font-size: 11px; letter-spacing: 0.06em; color: var(--ink-2);
+}
+.up-shot .kind {
+  position: absolute; left: 6px; bottom: 6px;
+  padding: 0 4px;
+  font-family: var(--mono); font-size: 9.5px; letter-spacing: 0.06em;
+  color: var(--ink-2);
+  background: var(--paper);
+  border: 1px solid var(--line-strong);
+}
+.up-cell .cap {
+  display: flex; justify-content: space-between; gap: 8px;
+  padding: 6px 8px;
+  font-family: var(--mono); font-size: 10.5px; color: var(--ink-2);
+}
+.up-cell .cap .n { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.up-cell a:hover .cap { color: var(--ink); }
+
+@media (max-width: 760px) {
+  .dropzone { padding: 32px 16px; }
+  .up-row { grid-template-columns: minmax(0, 1fr) 76px 76px; gap: 6px 12px; }
+  .up-grid { grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); }
+}
+
 @media (min-width: 1680px) {
   .bd-kpi .v { font-size: 23px; }
   .bd-kpi[data-emph="1"] .v { font-size: 38px; }
@@ -1153,4 +1248,302 @@ body.no-scroll { overflow: hidden; }
 /* 小屏（iPhone SE / 13 mini 一档）：去掉面板说明，只留标题与代号 */
 @media (max-width: 420px) {
   .bd-cap .annot { display: none; }
+}
+
+/* ---- 山寨异动大屏（#altcoin） ----
+   同一个审计底稿世界：无卡片、无阴影、细线规；持仓用核对绿，触发用墨色实底，
+   冷却用次级墨。榜单是主体，所以给最宽的一栏和最长的滚动区。 */
+.alt-flag {
+  border: 1px solid var(--line-strong);
+  padding: 2px 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--ink-2);
+}
+/* 右上角当前时间：大屏上一眼确认行情与心跳是否在走 */
+.alt-clock {
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  font-size: 12.5px;
+  letter-spacing: 0.06em;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+/* 前端自助重置：默认低调，悬停才变审计红 */
+.alt-reset {
+  font: 500 11px/1 var(--mono);
+  letter-spacing: 0.04em;
+  color: var(--ink-2);
+  background: transparent;
+  border: 1px solid var(--line-strong);
+  padding: 4px 9px;
+  cursor: pointer;
+}
+.alt-reset:hover { color: var(--bad); border-color: var(--bad); }
+.alt-reset:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.alt-reset:disabled { opacity: 0.5; cursor: default; }
+/* 默认左右 0.5:1；中间留一条可拖的竖槽，拖动后由 app.js 写 inline grid-template-columns */
+.alt-grid { grid-template-columns: minmax(0, 0.5fr) 14px minmax(0, 1fr); gap: 0; }
+.alt-split {
+  position: relative;
+  cursor: col-resize;
+  touch-action: none;
+  background: transparent;
+}
+.alt-split::before {
+  content: "";
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  left: 50%;
+  width: 1px;
+  margin-left: -0.5px;
+  background: var(--line);
+}
+.alt-split:hover::before,
+.alt-split[data-drag="1"]::before { width: 2px; margin-left: -1px; background: var(--ink); }
+.alt-split:focus-visible { outline: 2px solid var(--ink); outline-offset: -3px; }
+.alt-scan { flex: none; }
+.alt-scan .bd-body { overflow: visible; }
+.alt-scan-line { display: flex; flex-wrap: wrap; gap: 4px 22px; margin-top: 4px; font-size: 11.5px; color: var(--ink-2); }
+.alt-scan-line b { color: var(--ink); font-weight: 600; }
+
+.alt-universe .bd-body { overflow-y: auto; }
+.alt-uhead, .alt-urow {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr) 72px 62px 116px 88px;
+  gap: 10px;
+  align-items: baseline;
+  padding: 5px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 11.5px;
+}
+.alt-uhead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--paper);
+  color: var(--ink-2);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  border-bottom-color: var(--line-strong);
+}
+.alt-uhead .tr,
+.alt-urow .c,
+.alt-urow .v,
+.alt-urow .g,
+.alt-urow .alt-st { text-align: right; }
+.alt-urow .r { color: var(--ink-2); }
+.alt-urow .s { font-weight: 500; }
+.alt-urow .v,
+.alt-urow .g { color: var(--ink-2); }
+.alt-urow[data-held="1"] { background: color-mix(in srgb, var(--ok) 7%, transparent); }
+.alt-urow[data-held="1"] .s { font-weight: 600; }
+.alt-st { font-family: var(--mono); font-size: 11px; letter-spacing: 0.04em; color: var(--ink-2); }
+.alt-st[data-k="pos"] { color: var(--ok); }
+.alt-st[data-k="hit"] { background: var(--ink); color: var(--paper); padding: 0 5px; }
+
+.alt-pos-panel { flex: none; }
+/* 持仓横排：1 笔占满、2~3 笔并排，图表不再挤在右栏半宽里 */
+.alt-pos-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 0 22px; }
+.alt-side { display: flex; flex-direction: column; gap: 14px; min-height: 0; }
+.alt-side > .bd-panel { flex: 1 1 0; min-height: 0; }
+.alt-side .bd-body { overflow-y: auto; }
+.alt-chart { display: block; width: 100%; height: auto; margin: 4px 2px; }
+.alt-chart .axis { font-family: var(--mono); font-size: 12px; fill: var(--ink-2); }
+/* 明细弹窗里的放大版：画幅更高、少 20 根 K 线，刻度字号也放大 */
+.alt-chart-lg { margin: 2px 0 4px; }
+.alt-chart-lg .axis { font-size: 13px; }
+.alt-pos { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.alt-pos:last-child { border-bottom: 0; }
+/* 空仓槽位：始终占住一个仓位格，版面不因空仓缺一块 */
+.alt-pos-empty {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 6px;
+  min-height: 172px;
+  padding: 14px;
+  border: 1px dashed var(--line-strong);
+}
+.alt-pos-empty-h { font-size: 12px; letter-spacing: 0.08em; color: var(--ink-2); }
+.alt-pos-empty-note { font-size: 12px; color: var(--ink-2); }
+.alt-pos-h { display: flex; align-items: baseline; gap: 10px; }
+.alt-pos-h .s { font-size: 13px; font-weight: 600; }
+.alt-pos-h .side { font-size: 11px; letter-spacing: 0.08em; color: var(--ok); }
+.alt-kind {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--ink-2);
+  border: 1px solid var(--line-strong);
+  padding: 0 4px;
+}
+.alt-pos-h .pnl-wrap { margin-left: auto; display: flex; align-items: baseline; gap: 6px; }
+.alt-pos-h .pnl-k { font-size: 11px; color: var(--ink-2); }
+.alt-pos-h .pnl { font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.alt-pos-h .pnl-pct { font-size: 12px; font-variant-numeric: tabular-nums; }
+.alt-pos-h .pnl.pos,
+.alt-pos-h .pnl-pct.pos { color: var(--ok); }
+.alt-pos-h .pnl.neg,
+.alt-pos-h .pnl-pct.neg { color: var(--bad); }
+.alt-pos-l { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 3px; font-size: 11px; color: var(--ink-2); }
+.alt-pos-l b { color: var(--ink); font-weight: 500; }
+
+.alt-sig {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr) auto;
+  gap: 10px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 11.5px;
+}
+.alt-sig .t { color: var(--ink-2); }
+.alt-sig .s b { font-weight: 600; }
+.alt-sig .d { color: var(--ink-2); text-align: right; }
+.alt-sig[data-k="OPEN"] .d { color: var(--ok); font-weight: 600; }
+
+.alt-book-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 3px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 11.5px;
+}
+.alt-book-row .k { color: var(--ink-2); }
+.alt-fill {
+  display: grid;
+  grid-template-columns: 56px 64px minmax(0, 1fr) auto auto;
+  gap: 10px;
+  align-items: baseline;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 11px;
+}
+.alt-fill .t { color: var(--ink-2); }
+.alt-fill .d.pos { color: var(--ok); }
+.alt-fill .d.neg { color: var(--bad); }
+
+/* 持仓明细弹窗：纸面 + 墨色细边，不用阴影；数字仍走等宽 */
+.alt-detail-btn {
+  margin-left: 8px;
+  font: 500 11px/1 var(--mono);
+  letter-spacing: 0.04em;
+  color: var(--ink-2);
+  background: transparent;
+  border: 1px solid var(--line-strong);
+  padding: 3px 8px;
+  cursor: pointer;
+}
+.alt-detail-btn:hover { color: var(--ink); border-color: var(--ink); }
+.alt-detail-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.alt-fill .alt-detail-btn { margin-left: 0; }
+
+.alt-select {
+  margin-left: 6px;
+  font: 500 11px/1 var(--mono);
+  color: var(--ink-2);
+  background: transparent;
+  border: 1px solid var(--line-strong);
+  padding: 1px 2px;
+  cursor: pointer;
+}
+.alt-select:hover { color: var(--ink); border-color: var(--ink); }
+.alt-select-first { margin-left: auto; }
+.alt-chart-loading { padding: 28px 0; text-align: center; font-size: 12px; color: var(--ink-2); }
+
+.alt-dialog {
+  width: min(880px, calc(100vw - 32px));
+  max-height: min(86vh, 760px);
+  /* 全局 * { margin: 0 } 把 dialog 的自动居中一起清掉了，不写这行弹窗会贴左上角 */
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--ink);
+  background: var(--paper);
+  color: var(--ink);
+}
+.alt-dialog::backdrop { background: color-mix(in srgb, var(--ink) 55%, transparent); }
+.alt-dialog-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line-strong);
+}
+.alt-dialog-head h3 { margin: 0; font: 600 14px/1.4 var(--sans); }
+.alt-dialog-body { padding: 10px 16px 14px; max-height: calc(86vh - 56px); overflow-y: auto; }
+.alt-dl {
+  display: grid;
+  grid-template-columns: 108px minmax(0, 1fr);
+  gap: 6px 14px;
+  margin-top: 8px;
+  font-size: 12.5px;
+}
+.alt-dl dt { color: var(--ink-2); }
+.alt-dl dd { margin: 0; font-family: var(--mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.alt-detail-note { margin-top: 10px; font-size: 11.5px; color: var(--ink-2); }
+.alt-detail-empty { padding: 18px 0; font-size: 13px; color: var(--ink-2); }
+
+/* 开仓逻辑：左侧细规竖线，规则与「为什么开」两段分开写 */
+.alt-why { margin-top: 10px; padding: 2px 0 2px 10px; border-left: 2px solid var(--line-strong); }
+.alt-why-h { font: 600 12px/1.5 var(--sans); }
+.alt-why-rule { margin-top: 3px; font-size: 11.5px; line-height: 1.65; color: var(--ink-2); }
+.alt-why-fact { margin-top: 5px; font-size: 12px; line-height: 1.65; }
+.alt-why-fact b { font-weight: 600; }
+
+/* 本次重置后的全部成交：等宽表格，窄屏横向滚动而不是折行 */
+.bd-cap .alt-detail-btn { margin-left: auto; }
+.alt-hist-sum {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line-strong);
+  font-size: 12.5px;
+}
+.alt-hist-sum b { font-weight: 600; color: var(--ink); }
+.alt-hist { overflow-x: auto; margin-top: 2px; }
+.alt-hist-head, .alt-hist-row {
+  display: grid;
+  grid-template-columns: 84px 76px minmax(0, 1fr) 76px 88px 66px 66px;
+  gap: 8px;
+  align-items: baseline;
+  min-width: 600px;
+}
+.alt-hist-head {
+  padding: 7px 0 5px;
+  font-size: 11.5px;
+  letter-spacing: 0.06em;
+  color: var(--ink-2);
+  border-bottom: 1px solid var(--line-strong);
+}
+.alt-hist-row { padding: 5px 0; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+.alt-hist-row .t, .alt-hist-row .w { color: var(--ink-2); }
+.alt-hist-row .s { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.alt-hist-row .pos { color: var(--ok); }
+.alt-hist-row .neg { color: var(--bad); }
+
+@media (max-width: 1180px) {
+  .alt-grid { grid-template-columns: 1fr; gap: 14px; }
+  .alt-split { display: none; }
+  /* 窄屏先看持仓与浮盈，再看 50 行榜单：否则浮盈被长列表推到屏幕外 */
+  .alt-side { order: 1; }
+  .alt-universe { order: 2; }
+  .alt-universe .bd-body { max-height: 360px; }
+}
+@media (min-width: 1680px) {
+  .alt-uhead, .alt-urow, .alt-sig, .alt-pos-l { font-size: 12.5px; }
+}
+
+@media (max-width: 760px) {
+  /* 手机上榜单只留名次、标的、24h、状态：成交额与 1m 触发让位给标的名 */
+  .alt-uhead, .alt-urow { grid-template-columns: 24px minmax(0, 1fr) 66px 74px; gap: 8px; }
+  .alt-uhead span:nth-child(4),
+  .alt-uhead span:nth-child(5),
+  .alt-urow .v,
+  .alt-urow .g { display: none; }
+  .alt-side .bd-body { max-height: 320px; }
 }

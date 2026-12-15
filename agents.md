@@ -147,6 +147,7 @@ python -m src.run_cycle --factor feat_xxx --stage run   # 一轮研究循环（�
 |---|---|
 | 接/改数据源，查下载口径、限频、代理、实盘接口报错 | `docs/data_sources.md` |
 | 改看板、模拟盘驱动、推送分群、实盘额度/自动开仓/保本止损 | `docs/live_trading.md` |
+| 山寨异动的选池/定仓/择时/离场规则、参数台账与运行样本 | `docs/altcoin.md` |
 | 跑研究循环、预登记与判定口径 | `docs/run_cycle.md` |
 | 查命令（下载 / 清洗 / 特征 / 检验 / 回测 / 编排） | `docs/commands.md` |
 | 看技术选型理由 | `docs/tech_stack.md` |

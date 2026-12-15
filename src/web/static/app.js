@@ -1,5 +1,5 @@
 /* Quanty 看板 — 审计底稿世界：每个数字带来源代号，缺口永久留痕。
-   路由：账户收益率 / K 线购买 / 模拟盘 / 实盘 / 模型训练计划 / 研究底账。
+   路由：账户收益率 / K 线购买 / 模拟盘 / 实盘 / 模型训练计划 / 研究底账 / 远程投放。
    模拟盘与实盘是两个独立视图与两条独立接口，前端不混用状态。 */
 "use strict";
 
@@ -16,7 +16,25 @@ const S = {
   market: null,
   paper: null,
   live: null,
+  altcoin: null,
+  altAt: 0, // 最近一次收到山寨异动数据的本地时刻，用于兜底轮询
+  altPoll: null,
+  altDetail: "", // 明细弹窗当前展示的标的（或成交 ts）；空 = 弹窗关闭
+  altDetailKind: "", // "pos" 持仓明细 | "fill" 成交明细 | "history" 本次重置后全部成交
+  altHistory: null, // 历史明细缓存（按需拉 /api/altcoin/fills）
+  altChartEvery: Number(localStorage.getItem("quanty.alt.chart")) || 3, // 持仓图刷新间隔（秒）
+  altChartIv: localStorage.getItem("quanty.alt.interval") || "1m", // 持仓图周期
+  altChartAt: 0,
+  altChartCache: {},
+  altChartData: {}, // 非 1m 周期的 K 线缓存（按需拉 REST）
+  altChartPending: {},
+  altClockTimer: null,
+  altPollAt: 0,
+  altSplitResize: false, // 窗口 resize 监听只挂一次：视图重建后仍指向当前的 #alt-grid
   optimize: null,
+  upload: null,
+  upBusy: false,
+  upWindowBound: false,
   marks: {},
   draft: { symbol: "BTCUSDT", side: "BUY", quantity: "0.001", order_type: "MARKET", limit_price: "", confirm: "" },
   poll: null,
@@ -1712,6 +1730,7 @@ const VIEW_TOPICS = {
   market: [],
   paper: ["paper"],
   live: ["live"],
+  altcoin: ["altcoin"],
   train: [],
   research: [],
 };
@@ -1720,7 +1739,7 @@ const WS = { sock: null, retry: 0, timer: null, fallback: null, topics: [] };
 
 /* WS 不可用时（后端没起、代理拦截、旧进程没有 /ws）按同一节奏降级轮询，
    间隔与服务端推送间隔对齐，不额外增加 weight。 */
-const FALLBACK_S = { account: 15, paper: 8, live: 8 };
+const FALLBACK_S = { account: 15, paper: 8, live: 8, altcoin: 20 };
 
 function setWsBadge(state) {
   const el = $("#ws-badge");
@@ -1740,6 +1759,8 @@ async function refreshView(name) {
     renderPaper(await api("/api/paper"));
   } else if (name === "live") {
     renderLive(await api("/api/live"));
+  } else if (name === "altcoin") {
+    renderAltcoin(await api("/api/altcoin"));
   }
 }
 
@@ -1841,6 +1862,10 @@ function wsApply(msg) {
     setAccountBadge(data);
     if (S.overview) S.overview.account = data;
     if (S.current === "account") renderAccount(data);
+  } else if (msg.type === "altcoin") {
+    S.altcoin = data;
+    S.altAt = Date.now();
+    if (S.current === "altcoin") renderAltcoin(data);
   }
 }
 
@@ -2500,14 +2525,1261 @@ function bindBoard() {
   sync();
 }
 
+/* ---- 山寨异动（#altcoin）：独立模拟盘账本，只看 24h 涨幅榜前 50 的 1m 放量突破 ---- */
+
+function altcoinLayout() {
+  return `
+  <section class="board alt-board">
+    <header class="board-head">
+      <div class="bd-title">山寨异动<span class="bd-sub">1m 放量突破 · 涨幅榜前 50</span><span class="bd-data" id="alt-data"></span></div>
+      <div class="bd-tools">
+        <span class="alt-clock mono" id="alt-clock">--:--:--</span>
+        <span class="alt-flag">独立模拟盘</span>
+        <button class="alt-reset" type="button" id="alt-reset" title="重置独立模拟盘（需填原因）">重置</button>
+        <button class="bd-full" type="button" id="alt-full" title="铺满显示器，Esc 退出">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2.5H2.5V6M10 2.5h3.5V6M6 13.5H2.5V10M10 13.5h3.5V10"/></svg>
+          <span id="alt-full-label">全屏</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="bd-strip" id="alt-strip"></div>
+
+    <div class="bd-panel alt-scan">
+      <div class="bd-cap">扫描进度 <span class="ref">ALT-01</span><span class="annot" id="alt-rule"></span></div>
+      <div id="alt-scan" class="bd-body"></div>
+    </div>
+
+    <div class="bd-panel alt-pos-panel">
+      <div class="bd-cap">持仓 <span class="ref">ALT-03</span><span class="annot" id="alt-pos-cap"></span>
+        <select id="alt-chart-iv" class="alt-select alt-select-first" title="K 线周期">
+          <option value="1m">1m</option>
+          <option value="3m">3m</option>
+          <option value="5m">5m</option>
+          <option value="15m">15m</option>
+          <option value="1h">1h</option>
+          <option value="4h">4h</option>
+        </select>
+        <select id="alt-chart-every" class="alt-select" title="K 线刷新间隔">
+          <option value="1">图 1s</option>
+          <option value="3">图 3s</option>
+          <option value="5">图 5s</option>
+          <option value="10">图 10s</option>
+        </select>
+      </div>
+      <div id="alt-pos" class="bd-body alt-pos-row"></div>
+    </div>
+
+    <div class="board-grid alt-grid" id="alt-grid">
+      <div class="bd-panel alt-universe">
+        <div class="bd-cap">涨幅榜 · 前 50 <span class="ref">ALT-02</span><span class="annot">24h 成交额 ≥ 5M · 排除 BTC/ETH · 只做多</span></div>
+        <div id="alt-universe" class="bd-body"></div>
+      </div>
+      <div class="alt-split" id="alt-split" role="separator" aria-orientation="vertical"
+        aria-label="拖动调整左右宽度，双击恢复 1:1" tabindex="0"></div>
+      <div class="bd-side alt-side">
+        <div class="bd-panel">
+          <div class="bd-cap">最近触发 <span class="ref">ALT-04</span></div>
+          <div id="alt-signals" class="bd-body"></div>
+        </div>
+        <div class="bd-panel">
+          <div class="bd-cap">模拟账本 <span class="ref">ALT-05</span><span class="annot">独立于主模拟盘</span>
+            <button type="button" id="alt-history" class="alt-detail-btn">历史明细</button>
+          </div>
+          <div id="alt-book" class="bd-body"></div>
+        </div>
+      </div>
+    </div>
+
+    <dialog id="alt-detail" class="alt-dialog" aria-labelledby="alt-detail-title">
+      <div class="alt-dialog-head">
+        <h3 id="alt-detail-title">持仓明细</h3>
+        <button type="button" id="alt-detail-close" class="alt-detail-btn">关闭</button>
+      </div>
+      <div id="alt-detail-body" class="alt-dialog-body"></div>
+    </dialog>
+  </section>`;
+}
+
+function altAgo(ms) {
+  if (!ms) return "—";
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 60) return `${s} 秒前`;
+  if (s < 3600) return `${Math.round(s / 60)} 分钟前`;
+  return `${(s / 3600).toFixed(1)} 小时前`;
+}
+
+function paintAltDataBadge(data) {
+  const dataEl = $("#alt-data");
+  if (!dataEl || !data) return;
+  const cfg = data.config || {};
+  const last = data.last || {};
+  const ts = last.ts_ms || data.universe_ts_ms;
+  const lagS = ts ? Math.round((Date.now() - ts) / 1000) : null;
+  const bad = !data.enabled || (lagS != null && lagS > Math.max(90, (cfg.scan_s || 20) * 4));
+  dataEl.dataset.state = bad ? "warn" : "ok";
+  dataEl.innerHTML = ts
+    ? `最近一拍 <b class="mono">${bjDateTime(ts).slice(11)}</b> · ${altAgo(ts)}${data.enabled ? "" : " · 未启用"}`
+    : "尚未跑出第一拍";
+}
+
+function altVol(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return "—";
+  return n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : `${(n / 1e6).toFixed(1)}M`;
+}
+
+// 老状态文件里 triggers/entries 存的是计数，新的一拍存的是标的列表：两种都要能渲染
+function altCount(v) {
+  return Array.isArray(v) ? v.length : Number(v || 0);
+}
+
+const ALT_FILL_LABEL = {
+  ALT_BREAKOUT: "突破开仓",
+  ALT_RANGE: "区间开仓",
+  ALT_AMBUSH: "埋伏开仓",
+  ALT_FAST: "急拉开仓",
+  SL: "止损",
+  TP: "止盈",
+  TIME: "时间止损",
+  FAIL03R: "0.3R 失效",
+  STALL: "无波动离场",
+  FAKE: "诱多回撤",
+  UNHOLD: "突破失守",
+  RESET: "重置",
+};
+
+// 四种入场路径：突破 / 区间 / 埋伏 / 5s 急拉。老账本没有 kind 时按突破显示。
+const ALT_KIND_LABEL = { breakout: "突破", range: "区间", ambush: "埋伏", fast: "急拉" };
+const altKind = (k) => ALT_KIND_LABEL[k] || "突破";
+
+// 这一类入场到底在赌什么：参数从 /api/altcoin 的 config 读，改配置后这里跟着变
+function altKindRule(kind, cfg) {
+  const holdNote = cfg.fail_enabled === false
+    ? "长线模式：不设 0.3R 失效、不设无波动离场，最多扛 24 小时"
+    : `跌破开仓价 ${cfg.fail_r || 0.3}R 且 1m 收阴立即离场${cfg.stall_enabled === false ? "" : "，5 分钟无波动离场"}`;
+  const holdTxt = (m) => (Number(m) >= 60 ? `${Math.round(Number(m) / 60)} 小时` : `${Number(m)} 分钟`);
+  if (kind === "fast") {
+    return `5s 单根涨幅 ≥${((cfg.fast_ret_5s || 0.0035) * 100).toFixed(2)}%（或 3 根累计 ≥0.6%，且最后一根 ≥${((cfg.fast_cum_last || 0.00175) * 100).toFixed(2)}%）、量比 ≥${cfg.fast_vol_ratio || 3}×、突破前 ${cfg.fast_level_bars || 12} 根 5s（60 秒）最高；最近两根 5s 主动买占比 ≥${((cfg.fast_buy_share || 0.6) * 100).toFixed(0)}%、单笔最大成交 ≤25%；并且必须过 1m 结构：最近 3 根 1m 低点/收盘抬高、站上前 5 根高、当前 1m ≥${((cfg.fast_one_m_ret || 0.01) * 100).toFixed(1)}%；突破后 5s 没跌回才进；入场 ${cfg.fast_hold_check || 15} 秒内跌回突破位立即撤；${holdNote}。`;
+  }
+  if (kind === "range") {
+    return `60 分钟箱体宽度 ${((cfg.range_min_width || 0.022) * 100).toFixed(1)}%–${((cfg.range_max_width || 0.12) * 100).toFixed(0)}%，现价落在箱体底部 ${((cfg.range_entry_zone || 0.15) * 100).toFixed(0)}% 内才做多；止损 = 箱体下沿再低 0.6%；目标 = 下沿 + ${((cfg.range_tp_frac || 0.85) * 100).toFixed(0)}% 区间高度；${holdTxt(cfg.range_time_stop || 20)}没到目标撤；${holdNote}。`;
+  }
+  if (kind === "ambush") {
+    return `日线收在 MA20 上方、1h MA20 上行、现价回踩到 1h MA20 的 −3%~+1%、且不破最近 24 根 1h 低点；最近一根 1m 收阳并站上 5 根均线才进场；止损 = 结构低点再低 0.5%；${holdTxt(cfg.ambush_time_stop || 240)}没走起来撤。`;
+  }
+  return `1m 实时涨幅 ≥${((cfg.min_ret_pct || 0) * 100).toFixed(1)}%、量比 ≥${cfg.volume_ratio || 0}×、最近 ${cfg.structure_bars || 3} 根 1m 低点与收盘都在抬高，且收盘站上前 ${cfg.breakout_lookback || 5} 根最高；1m 涨幅 ÷ 止损宽度 ≥${cfg.min_impulse_ratio || 1}，入场 ${cfg.break_hold_check || 20} 秒内跌回突破位立即撤；止损 = ${cfg.sl_atr_mult || 1.5}×5m ATR；不设固定止盈，峰值回撤 ${cfg.trail_r || 0.7}R 离场；${holdNote}。`;
+}
+
+// 山寨币价格可能只有 0.02 甚至 0.000001，两位小数会把不同价位显示成同一个数
+function altPx(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return "—";
+  if (n === 0) return "0";
+  const abs = Math.abs(n);
+  const digits = abs >= 1000 ? 2 : abs >= 1 ? 4 : abs >= 0.01 ? 6 : 8;
+  return n.toFixed(digits).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
+}
+
+const ALT_IV_MS = { "1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000 };
+
+// 当前该画哪份 K 线：1m 用每拍推送里带的（WS 零 weight），其它周期用按需拉的缓存
+function altChartOf(pos) {
+  const iv = S.altChartIv || "1m";
+  if (iv === "1m") return pos.chart || null;
+  return S.altChartData[`${pos.symbol}:${iv}`] || null;
+}
+
+// 非 1m 周期走 REST：5 秒内不重复取，失败也留一条空记录等下一轮重试
+function ensureAltCharts(positions) {
+  const iv = S.altChartIv || "1m";
+  if (iv === "1m" || !positions.length) return;
+  const now = Date.now();
+  positions.forEach((pos) => {
+    const key = `${pos.symbol}:${iv}`;
+    const hit = S.altChartData[key];
+    if (hit && now - (hit.at || 0) < 5000) return;
+    if (S.altChartPending[key]) return;
+    S.altChartPending[key] = true;
+    api(`/api/altcoin/chart?symbol=${encodeURIComponent(pos.symbol)}&interval=${encodeURIComponent(iv)}&limit=80`)
+      .then((data) => {
+        S.altChartData[key] = { ...data, at: Date.now() };
+      })
+      .catch(() => {
+        S.altChartData[key] = { candles: [], at: Date.now() };
+      })
+      .finally(() => {
+        delete S.altChartPending[key];
+        if (S.altcoin && S.current === "altcoin") {
+          S.altChartAt = 0; // 标记到期，下一拍立刻用新数据重绘
+          renderAltcoin(S.altcoin);
+        }
+      });
+  });
+}
+
+// 持仓标的的 K 线：带开仓/失效/止损三条线，量程把三条线一起包住。
+// big = 明细弹窗放大版：画幅更高、少 20 根、刻度更大。
+function altPosChart(pos, big = false) {
+  const chart = altChartOf(pos);
+  const all = (chart && chart.candles) || [];
+  const candles = big ? all.slice(-60) : all;
+  if (!candles.length) return "";
+  const iv = (chart && chart.interval) || S.altChartIv || "1m";
+  const W = big ? 860 : 640;
+  const H = big ? 320 : 168;
+  const axisFont = big ? 13 : 12;
+  const padT = big ? 24 : 20;
+  const padB = big ? 24 : 18;
+  const n = candles.length;
+
+  let hi = -Infinity;
+  let lo = Infinity;
+  candles.forEach((c) => {
+    hi = Math.max(hi, c[2]);
+    lo = Math.min(lo, c[3]);
+  });
+  const lines = [
+    { p: Number(pos.entry_price || 0), label: "开仓", color: "var(--ink)", dash: "5 3" },
+    { p: Number(pos.fail_price || 0), label: "失效", color: "var(--ink-2)", dash: "2 3" },
+    { p: Number(pos.sl_price || 0), label: "止损", color: "var(--bad)", dash: "2 3" },
+  ].filter((x) => x.p > 0);
+  lines.forEach((x) => {
+    hi = Math.max(hi, x.p);
+    lo = Math.min(lo, x.p);
+  });
+  const margin = (hi - lo) * 0.06 || hi * 0.002 || 1;
+  hi += margin;
+  lo -= margin;
+
+  // 左右边距按「实际要写的最长数字」算，而不是固定 54px：
+  // 小币 0.00750767 这种 8 位小数不会再被裁掉，右侧价位标签也留够宽度。
+  const px = altPx;
+  const ticks = [0, 1, 2, 3].map((g) => lo + ((hi - lo) * g) / 3);
+  const tickLen = Math.max(...ticks.map((t) => px(t).length));
+  const padL = Math.max(big ? 64 : 46, Math.ceil(tickLen * axisFont * 0.62) + 12);
+  const levelLen = Math.max(...lines.map((l) => `${l.label} ${px(l.p)}`.length), 1);
+  const padR = Math.max(big ? 104 : 76, Math.ceil(levelLen * axisFont * 0.62) + 14);
+
+  const ph = H - padT - padB;
+  const step = (W - padL - padR) / n;
+  const bw = Math.max(1.2, Math.min(big ? 9 : 6, step * 0.62));
+  const x = (i) => padL + step * (i + 0.5);
+  const y = (p) => padT + ((hi - p) / (hi - lo)) * ph;
+
+  const marks = candles.map((c, i) => {
+    const [, o, h, l, close] = c;
+    const up = close >= o;
+    const color = up ? "var(--ok)" : "var(--bad)";
+    const cx = x(i);
+    const top = y(Math.max(o, close));
+    const bh = Math.max(1, y(Math.min(o, close)) - top);
+    return `<line x1="${cx.toFixed(1)}" y1="${y(h).toFixed(1)}" x2="${cx.toFixed(1)}" y2="${y(l).toFixed(1)}" stroke="${color}" stroke-width="1" vector-effect="non-scaling-stroke"/>` +
+      `<rect x="${(cx - bw / 2).toFixed(1)}" y="${top.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" fill="${up ? "var(--paper)" : color}" stroke="${color}" stroke-width="1" vector-effect="non-scaling-stroke"/>`;
+  }).join("");
+
+  // 三条价位标签挤在一起会互相盖住：按 y 排序后强制拉开最小间距，线仍画在真实价位上
+  const gap = big ? 18 : 14;
+  const placed = lines.map((l) => ({ ...l, ty: y(l.p) })).sort((a, b) => a.ty - b.ty);
+  for (let i = 1; i < placed.length; i += 1) {
+    if (placed[i].ty - placed[i - 1].ty < gap) placed[i].ty = placed[i - 1].ty + gap;
+  }
+  const bottom = H - padB - 2;
+  const over = placed.length ? placed[placed.length - 1].ty - bottom : 0;
+  if (over > 0) placed.forEach((l) => { l.ty -= over; });
+  if (placed.length && placed[0].ty < padT + 4) {
+    const lift = padT + 4 - placed[0].ty;
+    placed.forEach((l) => { l.ty += lift; });
+  }
+
+  const levels = placed.map((l) => {
+    const yy = y(l.p).toFixed(1);
+    return `<line x1="${padL}" y1="${yy}" x2="${W - padR}" y2="${yy}" stroke="${l.color}" stroke-width="1" stroke-dasharray="${l.dash}" vector-effect="non-scaling-stroke"/>` +
+      `<text x="${W - padR + 8}" y="${(l.ty + 4).toFixed(1)}" class="axis">${l.label} ${px(l.p)}</text>`;
+  }).join("");
+
+  // 左侧价格纵轴：4 条细线 + 刻度，直接读出价位
+  const grid = ticks.map((price) => {
+    const yy = y(price).toFixed(1);
+    return `<line x1="${padL}" y1="${yy}" x2="${W - padR}" y2="${yy}" stroke="var(--line)" stroke-width="1" vector-effect="non-scaling-stroke"/>` +
+      `<text x="${padL - 6}" y="${(Number(yy) + 4).toFixed(1)}" class="axis" text-anchor="end">${px(price)}</text>`;
+  }).join("");
+
+  // 小时级周期只写 HH:mm 会分不清哪一天，改成 MM-DD HH:mm
+  const longIv = (ALT_IV_MS[iv] || 0) >= 3_600_000;
+  const fmtT = (ms) => (longIv ? bjDateTime(ms).slice(5, 16) : bjDateTime(ms).slice(11, 16));
+  const t0 = fmtT(candles[0][0]);
+  const t1 = fmtT(candles[n - 1][0]);
+  const stampNow = bjDateTime(chart && chart.at ? chart.at : Date.now()).slice(11);
+  return `<svg class="alt-chart${big ? " alt-chart-lg" : ""}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(shortSym(pos.symbol))} 最近 ${n} 根 ${esc(iv)} K 线（含未收盘）">
+    ${grid}
+    <line x1="${padL}" y1="${padT + ph}" x2="${W - padR}" y2="${padT + ph}" stroke="var(--line-strong)" stroke-width="1" vector-effect="non-scaling-stroke"/>
+    ${levels}${marks}
+    <text x="${W - padR}" y="${big ? 14 : 12}" class="axis" text-anchor="end">${esc(iv)} · 更新 ${stampNow}</text>
+    <text x="${padL}" y="${H - 4}" class="axis">${t0}</text>
+    <text x="${W - padR}" y="${H - 4}" class="axis" text-anchor="end">${t1}</text>
+  </svg>`;
+}
+
+function altStatus(symbol, ctx) {
+  if (ctx.held.has(symbol)) return ["pos", "持仓"];
+  const until = (ctx.cooldown[symbol] || 0) + ctx.cooldownS * 1000;
+  if (until > ctx.now) return ["cool", `冷却 ${Math.ceil((until - ctx.now) / 60000)}m`];
+  if (ctx.hot.has(symbol)) return ["hit", "触发"];
+  return ["idle", "待机"];
+}
+
+function renderAltcoin(data) {
+  if (!data) return;
+  S.altcoin = data;
+  const strip = $("#alt-strip");
+  if (!strip) return;
+
+  const p = data.paper || {};
+  const cfg = data.config || {};
+  const last = data.last || {};
+  const now = Date.now();
+  // 0 是合法值（不冷却），不能用 || 兜底成 1800
+  const cooldownS = cfg.cooldown_s != null ? Number(cfg.cooldown_s) : 1800;
+  const maxPos = (cfg.max_positions || 2) + (cfg.ambush_on ? cfg.ambush_max_positions || 1 : 0);
+  const positions = p.positions || [];
+  const universe = data.universe || [];
+  const signals = data.signals || [];
+  const held = new Set(positions.map((x) => x.symbol));
+
+  const sigMap = {};
+  signals.forEach((s) => {
+    const prev = sigMap[s.symbol];
+    if (!prev || (s.ts_ms || 0) > (prev.ts_ms || 0)) sigMap[s.symbol] = s;
+  });
+  // 10 分钟内触发过才算「正在异动」，更早的只留在触发台账里
+  const hot = new Set();
+  Object.entries(sigMap).forEach(([sym, s]) => {
+    if (now - (s.ts_ms || 0) <= 10 * 60 * 1000) hot.add(sym);
+  });
+  const cooling = Object.values(data.cooldown || {}).filter((ts) => now - (ts || 0) < cooldownS * 1000).length;
+
+  // 数据新鲜度：一拍 20 秒，落后超过 1.5 分钟就是停了
+  paintAltDataBadge(data);
+
+  const start = Number(p.start_cash_usdt || 100);
+  paintHtml(strip, [
+    bdKpi("模拟净值 USDT", fmtLevel(p.equity_usdt), signOf((p.equity_usdt || 0) - start), "A-01", true),
+    bdKpi("收益率", fmtPct(p.return_pct), signOf(p.return_pct), "A-01", true),
+    bdKpi("浮盈 USDT", fmtMoney(p.unrealized_usdt), signOf(p.unrealized_usdt), "A-02", positions.length > 0),
+    bdKpi("已实现 USDT", fmtMoney(p.realized_pnl), signOf(p.realized_pnl), "A-02"),
+    bdKpi("持仓", `${positions.length}/${maxPos}`, "flat", "A-03"),
+    bdKpi("候选池", String(universe.length), "flat", "A-04"),
+    bdKpi("本拍扫描", String(last.scanned || 0), "flat", "A-04"),
+    bdKpi("冷却中", String(cooling), "flat"),
+  ].join(""));
+
+  const rule = $("#alt-rule");
+  if (rule) {
+    const exit = cfg.tp_r > 0
+      ? `+${cfg.tp_r}R 止盈`
+      : `不设止盈 · 峰值回撤 ${cfg.trail_r || 0.7}R 离场`;
+    const ctx10 = cfg.context_10m_on
+      ? `10m：≥${((cfg.context_ret_10m || 0) * 100).toFixed(1)}% · 量比 ≥${cfg.context_vol_10m || 0}× ｜ `
+      : "10m 仅记录 ｜ ";
+    rule.textContent = `60s：1m 实时 ≥${((cfg.min_ret_pct || 0) * 100).toFixed(1)}% · 量比 ≥${cfg.volume_ratio || 0}× · 最近 ${cfg.structure_bars || 3} 根 1m 抬高 · 前 ${cfg.breakout_lookback || 5} 根高点 ｜ ${ctx10}回抽 >${((cfg.max_slip_pct || 0) * 100).toFixed(1)}% 放弃 ｜ 冲击/止损 ≥${cfg.min_impulse_ratio || 1} ｜ 突破失守 ${cfg.break_hold_check || 20}s 内撤 ｜ 止损 ${cfg.sl_atr_mult || 0}×5m ATR ｜ ${exit} ｜ ${cfg.fail_enabled === false ? "长线扛单：无 0.3R 失效 / 无波动离场" : `跌破开仓价 ${cfg.fail_r || 0.3}R + 1m 收阴离场`} ｜ 最长 ${Math.round((cfg.time_stop_min || 60) / 60)}h${cfg.range_on ? ` ｜ 区间：箱体 ${((cfg.range_min_width || 0) * 100).toFixed(1)}–${((cfg.range_max_width || 0) * 100).toFixed(0)}% · 下沿 ${((cfg.range_entry_zone || 0) * 100).toFixed(0)}% 内做多 · 目标 ${((cfg.range_tp_frac || 0) * 100).toFixed(0)}% 高度` : ""}${cfg.ambush_on ? ` ｜ 埋伏：${((cfg.ambush_margin_pct || 0.1) * 100).toFixed(0)}% 权益 · 日线 + 1h MA20 回踩 · ${cfg.ambush_scan_s || 300}s 一扫 · 最多 ${cfg.ambush_max_positions || 1} 笔` : ""}${cfg.fast_on ? ` ｜ 急拉：5s ≥${((cfg.fast_ret_5s || 0.0035) * 100).toFixed(2)}% · 主动买 ≥${((cfg.fast_buy_share || 0.6) * 100).toFixed(0)}% · 站稳一根 5s` : ""}`;
+  }
+
+  const scanEl = $("#alt-scan");
+  if (scanEl) {
+    const total = last.universe || universe.length || 0;
+    const scanned = last.scanned || 0;
+    const pct = total ? Math.min(100, (scanned / total) * 100) : 0;
+    const errs = (last.errors || []).length;
+    scanEl.innerHTML = `
+      <div class="bd-track">
+        <div class="tk-h"><span class="k">本拍扫描 ${scanned}/${total}</span><span class="d mono">${(data.feed && data.feed.ready) ? "行情 WS" : "行情 REST"} · 巡检 ${cfg.manage_s || 1}s · 扫描 ${cfg.scan_s || 1}s · 榜单 ${cfg.rank_s || 20}s</span></div>
+        <div class="tk-bar"><i style="width:${pct.toFixed(1)}%"></i></div>
+      </div>
+      <div class="alt-scan-line mono">
+        <span>触发 <b>${altCount(last.triggers)}</b></span>
+        <span>开仓 <b>${altCount(last.entries)}</b></span>
+        <span>平仓 <b>${altCount(last.exits)}</b></span>
+        <span>冷却 <b>${cooling}</b></span>
+        <span class="${errs ? "bd-neg" : "bd-muted"}">错误 ${errs}</span>
+      </div>`;
+  }
+
+  const ctx = { held, cooldown: data.cooldown || {}, cooldownS, now, hot };
+  const uniEl = $("#alt-universe");
+  if (uniEl) {
+    if (!universe.length) {
+      paintHtml(uniEl, emptyBox(`候选池尚未刷新，等下一拍（≤${cfg.rank_s || 60} 秒）${stamp("缺口")}`));
+    } else {
+      const rows = universe.map((r, i) => {
+        const [kind, label] = altStatus(r.symbol, ctx);
+        const sig = hot.has(r.symbol) ? sigMap[r.symbol] : null;
+        const sigText = sig ? `+${(sig.ret_1m * 100).toFixed(2)}% ×${Number(sig.vol_ratio || 0).toFixed(1)}` : "—";
+        return `<div class="alt-urow" data-held="${held.has(r.symbol) ? "1" : "0"}">
+          <span class="r mono">${i + 1}</span>
+          <span class="s mono" title="${esc(r.symbol)}">${esc(shortSym(r.symbol))}</span>
+          <span class="c mono">${r.change_pct > 0 ? "+" : ""}${Number(r.change_pct || 0).toFixed(2)}%</span>
+          <span class="v mono">${altVol(r.quote_vol_usdt)}</span>
+          <span class="g mono">${sigText}</span>
+          <span class="alt-st" data-k="${kind}">${label}</span>
+        </div>`;
+      }).join("");
+      paintHtml(uniEl, `
+        <div class="alt-uhead">
+          <span>#</span><span>标的</span><span class="tr">24h</span><span class="tr">成交额</span><span class="tr">1m 触发</span><span class="tr">状态</span>
+        </div>${rows}`);
+    }
+  }
+
+  const posCap = $("#alt-pos-cap");
+  if (posCap) posCap.textContent = `${positions.length}/${maxPos} · 单笔风险 ${((cfg.risk_per_trade_pct || 0) * 100).toFixed(1)}% · ${cfg.leverage || 8}x`;
+  const posEl = $("#alt-pos");
+  // 持仓图按用户选的间隔重绘；文字与浮盈仍随每拍推送更新
+  const chartEveryMs = Math.max(1, Number(S.altChartEvery) || 3) * 1000;
+  const chartDue = Date.now() - (S.altChartAt || 0) >= chartEveryMs;
+  if (chartDue) {
+    S.altChartAt = Date.now();
+    if ((S.altChartIv || "1m") !== "1m") ensureAltCharts(positions);
+  }
+  const chartCache = {};
+  if (posEl) {
+    // 始终按仓位槽位数铺满：没持仓也保留两个空槽，一眼看出「现在是空仓」而不是版面缺一块
+    const slots = Math.max(Number(cfg.max_positions) || 2, positions.length);
+    const cards = positions.map((pos) => {
+        const entry = Number(pos.entry_price || 0);
+        const repriced = pos.repriced !== false;
+        const mark = Number(pos.mark_price || entry);
+        const baseSl = Number(pos.base_sl || 0);
+        const unitR = baseSl > 0 ? Math.abs(entry - baseSl) : 0;
+        const rNow = unitR > 0 ? (mark - entry) / unitR : null;
+        const upl = repriced ? Number(pos.unrealized_usdt || 0) : null;
+        const uplPct = upl == null || !pos.margin_usdt ? null : upl / Number(pos.margin_usdt);
+        const ckey = `${pos.symbol}:${pos.opened_ms || 0}:${S.altChartIv || "1m"}`;
+        let chartHtml = altPosChart(pos);
+        if (!chartDue && S.altChartCache[ckey]) chartHtml = S.altChartCache[ckey];
+        if (chartDue) chartCache[ckey] = chartHtml;
+        if (!chartHtml) {
+          chartHtml = `<div class="alt-chart-loading mono">${(S.altChartIv || "1m") === "1m"
+            ? "暂无 1m K 线，等 WS 推送"
+            : `读取 ${esc(S.altChartIv)} K 线…`}</div>`;
+        }
+        return `<div class="alt-pos">
+          ${chartHtml}
+          <div class="alt-pos-h">
+            <span class="s mono">${esc(shortSym(pos.symbol))}</span>
+            <span class="side mono">多 ${Number(pos.leverage || 1).toFixed(0)}x</span>
+            <span class="alt-kind">${esc(altKind(pos.kind))}</span>
+            <span class="pnl-wrap">
+              <span class="pnl-k">浮盈</span>
+              <span class="pnl mono ${upl == null ? "bd-neg" : signOf(upl)}">${upl == null ? "—" : fmtMoney(upl)}</span>
+              <span class="pnl-pct mono ${upl == null ? "bd-neg" : signOf(upl)}">${upl == null ? "取价失败" : fmtPct(uplPct)}</span>
+            </span>
+            <button type="button" class="alt-detail-btn" data-detail="${esc(pos.symbol)}">明细</button>
+          </div>
+          <div class="alt-pos-l mono">
+            <span>进 <b>${altPx(entry)}</b></span>
+            <span>现 <b>${repriced ? altPx(mark) : "—"}</b></span>
+            <span>${rNow == null ? "R —" : `R <b>${rNow >= 0 ? "+" : ""}${rNow.toFixed(2)}</b>`}</span>
+            <span>保证金 <b>${fmtLevel(pos.margin_usdt)}</b></span>
+            <span>名义 <b>${fmtLevel(pos.notional_usdt)}</b></span>
+          </div>
+          <div class="alt-pos-l mono">
+            <span>止损 ${altPx(pos.sl_price)}${mark ? `（距 ${(((pos.sl_price - mark) / mark) * 100).toFixed(2)}%）` : ""}</span>
+            ${pos.tp_price
+              ? `<span>止盈 ${altPx(pos.tp_price)}</span>`
+              : `<span class="bd-muted">止盈 不设 · 峰值回撤 ${cfg.trail_r || 0.7}R</span>`}
+            ${unitR > 0 ? `<span>失效 <b>${altPx(pos.fail_price || entry - (cfg.fail_r || 0.3) * unitR)}</b>${mark ? `（距 ${(((pos.fail_price || entry - (cfg.fail_r || 0.3) * unitR) - mark) / mark * 100).toFixed(2)}%）` : ""}</span>` : ""}
+            <span class="bd-muted">${pos.opened_ms ? `开于 ${bjDateTime(pos.opened_ms).slice(11)}` : ""}</span>
+          </div>
+        </div>`;
+    });
+    for (let i = positions.length; i < slots; i += 1) {
+      cards.push(`<div class="alt-pos alt-pos-empty">
+        <div class="alt-pos-empty-h mono">槽位 ${i + 1} · 空仓</div>
+        <p class="alt-pos-empty-note">等 1m 放量突破 / 区间下沿（1m 收阳确认才进）</p>
+      </div>`);
+    }
+    posEl.innerHTML = cards.join("");
+    if (chartDue) S.altChartCache = chartCache;
+  }
+
+  const sigEl = $("#alt-signals");
+  if (sigEl) {
+    const rows = signals.slice(-6).reverse();
+    sigEl.innerHTML = rows.length
+      ? rows.map((s) => {
+          const open = s.decision === "OPEN";
+          const why = open ? "开仓" : `跳过 · ${s.reason || "未说明"}`;
+          return `<div class="alt-sig" data-k="${open ? "OPEN" : "SKIP"}" title="${esc(s.why || "")}">
+            <span class="t mono">${bjDateTime(s.ts_ms || 0).slice(11)}</span>
+            <span class="s mono">${esc(shortSym(s.symbol))} ${s.kind === "range"
+              ? `<b>区间 ${(Number(s.range_width || 0) * 100).toFixed(1)}%</b> @${(Number(s.range_pos || 0) * 100).toFixed(0)}%`
+              : s.kind === "fast"
+                ? `<b>5s +${(Number(s.ret_5s || 0) * 100).toFixed(2)}%</b> 买${(Number(s.buy_share || 0) * 100).toFixed(0)}%`
+                : s.kind === "ambush"
+                ? `<b>埋伏 回踩 ${(((Number(s.price || 0) / Number(s.hour_ma || 1)) - 1) * 100).toFixed(2)}%</b>`
+                : `<b>+${(Number(s.ret_1m || 0) * 100).toFixed(2)}%</b> ×${Number(s.vol_ratio || 0).toFixed(1)}`}</span>
+            <span class="d">${esc(why)}</span>
+          </div>`;
+        }).join("")
+      : `<div class="bd-log-idle"><span>尚无触发</span><span>涨幅够但没突破前高、或量比不足时不会记录</span></div>`;
+  }
+
+  const bookEl = $("#alt-book");
+  if (bookEl) {
+    const fills = (p.fills || []).slice(0, 5);
+    bookEl.innerHTML = `
+      <div class="alt-book-row mono"><span class="k">现金</span><span class="v">${fmtLevel(p.cash_usdt)} USDT</span></div>
+      <div class="alt-book-row mono"><span class="k">占用保证金</span><span class="v">${fmtLevel(p.margin_used_usdt)} USDT</span></div>
+      <div class="alt-book-row mono"><span class="k">已实现 / 手续费</span><span class="v">${fmtMoney(p.realized_pnl)} / ${fmtLevel(p.fees_paid)}</span></div>
+      <div class="alt-book-row mono"><span class="k">成交笔数</span><span class="v">${p.fill_count || 0}</span></div>
+      ${fills.length
+        ? fills.map((f) => `<div class="alt-fill mono">
+            <span class="t">${bjDateTime(f.ts_ms || 0).slice(11)}</span>
+            <span class="w">${esc(ALT_FILL_LABEL[f.type] || f.type || "成交")}</span>
+            <span class="s">${esc(shortSym(f.symbol))}</span>
+            <span class="d ${signOf(f.realized_pnl_usdt || 0)}">${f.event === "RESET" ? fmtLevel(f.cash_usdt) : fmtMoney(f.realized_pnl_usdt)}</span>
+            <button type="button" class="alt-detail-btn" data-fill="${f.ts_ms}">明细</button>
+          </div>`).join("")
+        : '<p class="bd-muted">尚无成交</p>'}
+    `;
+  }
+
+  if (S.altDetail) renderAltDetail();
+}
+
+function altDetailHtml(pos, p) {
+  const cfg = p.config || {};
+  const entry = Number(pos.entry_price || 0);
+  const mark = Number(pos.mark_price || entry);
+  const baseSl = Number(pos.base_sl || 0);
+  const unitR = baseSl > 0 ? Math.abs(entry - baseSl) : 0;
+  const rNow = unitR > 0 ? (mark - entry) / unitR : null;
+  const upl = pos.repriced === false ? null : Number(pos.unrealized_usdt || 0);
+  const uplPct = upl == null || !pos.margin_usdt ? null : upl / Number(pos.margin_usdt);
+  const holdMin = pos.opened_ms ? Math.max(0, Math.round((Date.now() - pos.opened_ms) / 60000)) : null;
+  const fail = Number(pos.fail_price || 0);
+  const kind = altKind(pos.kind);
+  const uni = (p.universe || []).find((r) => r.symbol === pos.symbol);
+  const sig = (p.signals || [])
+    .slice()
+    .reverse()
+    .find((s) => s.symbol === pos.symbol);
+
+  const rows = [
+    ["类型", `${kind} · 多 ${Number(pos.leverage || 1).toFixed(0)}x`],
+    ["开仓价", altPx(entry)],
+    ["标记价", pos.repriced === false ? "取价失败" : altPx(mark)],
+    ["数量", fmtQty(pos.qty)],
+    ["名义 / 保证金", `${fmtLevel(pos.notional_usdt)} / ${fmtLevel(pos.margin_usdt)} USDT`],
+    ["浮盈", upl == null ? "—" : `${fmtMoney(upl)} USDT（占保证金 ${fmtPct(uplPct)}）`],
+    ["R 进度", rNow == null ? "—" : `${rNow >= 0 ? "+" : ""}${rNow.toFixed(2)}R`],
+    ["失效线（0.3R / 3% 封顶）", cfg.fail_enabled === false ? "长线模式：已关闭" : (fail ? `${altPx(fail)}（距现价 ${(((fail - mark) / mark) * 100).toFixed(2)}%）` : "—")],
+    ["单笔亏损封顶", cfg.fail_enabled === false ? "长线模式：按结构止损（1R）" : `权益 ${((cfg.max_loss_pct || 0.03) * 100).toFixed(0)}%：0.3R 比这更远时按此距离截断`],
+    ["止损价", `${altPx(pos.sl_price)}（距现价 ${mark ? (((pos.sl_price - mark) / mark) * 100).toFixed(2) : "—"}%）`],
+    ["止盈价", pos.tp_price ? altPx(pos.tp_price) : `不设 · 峰值回撤 ${cfg.trail_r || 0.7}R`],
+    ["强平价（估算）", pos.liq_price ? altPx(pos.liq_price) : "—"],
+    ["开仓时间", pos.opened_ms ? bjDateTime(pos.opened_ms) : "—"],
+    ["已持仓", holdMin == null ? "—" : `${holdMin} 分钟`],
+  ];
+  if (sig) {
+    if (sig.kind === "range") {
+      rows.push(["箱体", `宽 ${(Number(sig.range_width || 0) * 100).toFixed(2)}% · 入场分位 ${(Number(sig.range_pos || 0) * 100).toFixed(0)}%`]);
+    } else if (sig.kind === "fast") {
+      rows.push(["急拉结构", `5s ${(Number(sig.ret_5s || 0) * 100).toFixed(2)}% · 主动买 ${(Number(sig.buy_share || 0) * 100).toFixed(0)}% · 单笔最大 ${(Number(sig.max_trade_share || 0) * 100).toFixed(0)}%`]);
+    } else if (sig.kind === "ambush") {
+      rows.push(["埋伏结构", `日线 MA20 ${altPx(sig.day_ma)} · 1h MA20 ${altPx(sig.hour_ma)} · 结构低点 ${altPx(sig.swing_low)}`]);
+    } else {
+      rows.push(["触发", `1m ${(Number(sig.ret_1m || 0) * 100).toFixed(2)}% · 量比 ${Number(sig.vol_ratio || 0).toFixed(1)}×`]);
+    }
+  }
+  if (uni) {
+    rows.push(["24h 涨幅 / 成交额", `${uni.change_pct > 0 ? "+" : ""}${Number(uni.change_pct || 0).toFixed(2)}% / ${altVol(uni.quote_vol_usdt)}`]);
+  }
+
+  // 为什么开这一笔：优先用开仓时落盘的依据，老仓位退回到最近一条触发记录
+  const why = String(pos.why || (sig && sig.why) || "").trim();
+  const fact = why || (sig
+    ? sig.kind === "range"
+      ? `箱体宽 ${(Number(sig.range_width || 0) * 100).toFixed(2)}%，开仓时位于箱体底部 ${(Number(sig.range_pos || 0) * 100).toFixed(0)}% 分位（上下沿触碰次数未落盘）。`
+      : sig.kind === "fast"
+        ? `5s 涨 ${(Number(sig.ret_5s || 0) * 100).toFixed(2)}%、主动买占比 ${(Number(sig.buy_share || 0) * 100).toFixed(0)}%、单笔最大 ${(Number(sig.max_trade_share || 0) * 100).toFixed(0)}%。`
+        : sig.kind === "ambush"
+        ? `1h MA20 ${altPx(sig.hour_ma)}、结构低点 ${altPx(sig.swing_low)}、日线 MA20 ${altPx(sig.day_ma)}。`
+        : `最近 1m 涨 ${(Number(sig.ret_1m || 0) * 100).toFixed(2)}%、量比 ${Number(sig.vol_ratio || 0).toFixed(1)}×。`
+    : "开仓依据已随触发台账滚出最近 20 条，只剩规则说明。");
+
+  const detailChart = altPosChart(pos, true)
+    || `<div class="alt-chart-loading mono">${(S.altChartIv || "1m") === "1m"
+      ? "暂无 1m K 线，等 WS 推送"
+      : `读取 ${esc(S.altChartIv)} K 线…`}</div>`;
+  return `
+    ${detailChart}
+    <div class="alt-why">
+      <div class="alt-why-h">开仓逻辑 <span class="ref">${esc(altKind(pos.kind))}</span></div>
+      <p class="alt-why-rule">${esc(altKindRule(pos.kind, cfg))}</p>
+      <p class="alt-why-fact"><b>为什么开：</b>${esc(fact)}</p>
+    </div>
+    <dl class="alt-dl">
+      ${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}
+    </dl>
+    <p class="alt-detail-note">数据每 ${cfg.manage_s || 1} 秒随推送刷新；平仓后本窗口保留最后一帧，可关闭。</p>`;
+}
+
+function altFillDetailHtml(f, p) {
+  const isReset = f.event === "RESET";
+  const sig = (p.signals || []).slice().reverse().find((s) => s.symbol === f.symbol);
+  const uni = (p.universe || []).find((r) => r.symbol === f.symbol);
+  const rows = isReset ? [
+    ["事件", "账本重置"],
+    ["重置后现金", `${fmtLevel(f.cash_usdt)} USDT`],
+    ["原因", f.reason || "—"],
+    ["时间", bjDateTime(f.ts_ms || 0)],
+  ] : [
+    ["类型", ALT_FILL_LABEL[f.type] || f.type || "成交"],
+    ["方向", f.side === "BUY" ? "买入 · 开多" : "卖出 · 平多"],
+    ["标的", f.symbol || "—"],
+    ["数量", fmtQty(f.quantity)],
+    ["成交价", altPx(f.price)],
+    ["名义", `${fmtLevel(f.notional_usdt)} USDT`],
+    ["手续费", `${fmtLevel(f.fee_usdt)} USDT`],
+    ["已实现", `${fmtMoney(f.realized_pnl_usdt)} USDT`],
+    ["杠杆", `${Number(f.leverage || 1).toFixed(0)}x`],
+    ["成交后现金", `${fmtLevel(f.cash_after_usdt)} USDT`],
+    ["时间", bjDateTime(f.ts_ms || 0)],
+  ];
+  if (!isReset && sig) {
+    rows.push([
+      "开仓信号",
+      sig.kind === "range"
+        ? `区间 宽 ${(Number(sig.range_width || 0) * 100).toFixed(2)}% · 分位 ${(Number(sig.range_pos || 0) * 100).toFixed(0)}%`
+        : sig.kind === "fast"
+          ? `急拉 · 5s ${(Number(sig.ret_5s || 0) * 100).toFixed(2)}% · 主动买 ${(Number(sig.buy_share || 0) * 100).toFixed(0)}%`
+          : sig.kind === "ambush"
+          ? `埋伏 · 1h MA20 ${altPx(sig.hour_ma)} · 结构低点 ${altPx(sig.swing_low)}`
+          : sig.ret_1m != null
+            ? `1m ${(Number(sig.ret_1m) * 100).toFixed(2)}% · 量比 ${Number(sig.vol_ratio || 0).toFixed(1)}×`
+            : "—",
+    ]);
+  }
+  if (!isReset && uni) {
+    rows.push(["当前 24h", `${uni.change_pct > 0 ? "+" : ""}${Number(uni.change_pct || 0).toFixed(2)}% · ${altVol(uni.quote_vol_usdt)}`]);
+  }
+  return `<dl class="alt-dl">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
+    <p class="alt-detail-note">回执来自本地模拟盘流水；平仓按标记价撮合，不含真实滑点。</p>`;
+}
+
+function altHistoryHtml() {
+  const h = S.altHistory;
+  if (!h) return '<p class="alt-detail-empty">正在读取本次重置后的流水…</p>';
+  if (h.error) return `<p class="alt-detail-empty">读取失败：${esc(h.error)}</p>`;
+  const rows = h.fills || [];
+  const sum = `<div class="alt-hist-sum mono">
+      <span>本次重置后 <b>${h.count || 0}</b> 笔</span>
+      <span>已实现 <b class="${signOf(h.realized_usdt || 0)}">${fmtMoney(h.realized_usdt)}</b></span>
+      <span>手续费 <b>${fmtLevel(h.fees_usdt)}</b></span>
+      ${h.closed ? `<span>胜率 <b>${(Number(h.win_rate || 0) * 100).toFixed(0)}%</b>（${h.wins} 胜 / ${h.losses} 负）</span>` : ""}
+      ${h.profit_factor != null ? `<span>盈亏比 <b>${Number(h.profit_factor).toFixed(2)}</b></span>` : ""}
+      ${h.by_exit && Object.keys(h.by_exit).length
+        ? `<span class="bd-muted">离场：${Object.entries(h.by_exit).map(([k, v]) => `${esc(ALT_FILL_LABEL[k] || k)} ${v}`).join(" · ")}</span>`
+        : ""}
+      ${h.reset ? `<span class="bd-muted">重置于 ${bjDateTime(h.reset.ts_ms || 0)}${h.reset.reason ? ` · ${esc(h.reset.reason)}` : ""}</span>` : ""}
+    </div>`;
+  if (!rows.length) return `${sum}<p class="alt-detail-empty">本次重置后尚无成交。</p>`;
+  const head = `<div class="alt-hist-head mono">
+      <span>时间</span><span>类型</span><span>标的</span><span>数量</span><span>成交价</span><span>名义</span><span>已实现</span>
+    </div>`;
+  const list = rows.map((f) => {
+    const pnl = Number(f.realized_pnl_usdt || 0);
+    return `<div class="alt-hist-row mono">
+      <span class="t">${bjDateTime(f.ts_ms || 0).slice(5)}</span>
+      <span class="w">${esc(ALT_FILL_LABEL[f.type] || f.type || "成交")}</span>
+      <span class="s">${esc(shortSym(f.symbol))} ${f.side === "BUY" ? "买" : "卖"} ${Number(f.leverage || 1).toFixed(0)}x</span>
+      <span>${fmtQty(f.quantity)}</span>
+      <span>${altPx(f.price)}</span>
+      <span>${fmtLevel(f.notional_usdt)}</span>
+      <span class="${signOf(pnl)}">${fmtMoney(pnl)}</span>
+    </div>`;
+  }).join("");
+  return `${sum}<div class="alt-hist">${head}${list}</div>
+    ${h.truncated ? '<p class="alt-detail-note">只显示最近 2000 笔；更早的流水仍在 fills.jsonl 与 data 目录底账里。</p>' : ""}
+    <p class="alt-detail-note">口径：本地模拟盘按标记价撮合，不含真实滑点；金额单位 USDT。</p>`;
+}
+
+function renderAltDetail() {
+  const dlg = $("#alt-detail");
+  const body = $("#alt-detail-body");
+  if (!dlg || !body || !S.altDetail) return;
+  const p = S.altcoin || {};
+  const title = $("#alt-detail-title");
+  if (S.altDetailKind === "history") {
+    if (title) title.textContent = "本次重置后成交明细";
+    body.innerHTML = altHistoryHtml();
+    return;
+  }
+  if (S.altDetailKind === "fill") {
+    const ts = Number(S.altDetail);
+    const fill = (p.fills || []).find((f) => Number(f.ts_ms) === ts);
+    if (title) title.textContent = fill ? `${shortSym(fill.symbol)} 成交明细` : "成交明细";
+    body.innerHTML = fill
+      ? altFillDetailHtml(fill, p)
+      : '<p class="alt-detail-empty">该笔成交已滑出最近回执范围，可关闭窗口。</p>';
+    return;
+  }
+  const pos = ((p.paper && p.paper.positions) || []).find((x) => x.symbol === S.altDetail);
+  if (title) title.textContent = `${shortSym(S.altDetail)} 持仓明细`;
+  body.innerHTML = pos
+    ? altDetailHtml(pos, p)
+    : '<p class="alt-detail-empty">该仓位已平仓，可关闭窗口。</p>';
+}
+
+function showAltDialog() {
+  const dlg = $("#alt-detail");
+  if (!dlg) return;
+  renderAltDetail();
+  if (!dlg.open) {
+    try {
+      dlg.showModal();
+    } catch (_) {
+      dlg.setAttribute("open", "");
+    }
+  }
+}
+
+function openAltDetail(symbol) {
+  if (!symbol) return;
+  S.altDetailKind = "pos";
+  S.altDetail = symbol;
+  showAltDialog();
+}
+
+function openAltFill(ts) {
+  if (ts == null) return;
+  S.altDetailKind = "fill";
+  S.altDetail = String(ts);
+  showAltDialog();
+}
+
+async function loadAltHistory() {
+  try {
+    S.altHistory = await api("/api/altcoin/fills?limit=2000");
+  } catch (exc) {
+    S.altHistory = { error: String((exc && exc.message) || exc) };
+  }
+  if (S.altDetailKind === "history") renderAltDetail();
+}
+
+function openAltHistory() {
+  S.altDetailKind = "history";
+  S.altDetail = "history";
+  showAltDialog();
+  loadAltHistory();
+}
+
+const ALT_SPLIT_KEY = "quanty.alt.split";
+const ALT_SPLIT_MIN = 360; // 左右各留的最小像素，防止拖到看不见
+
+function altSplitRatio() {
+  const v = Number(localStorage.getItem(ALT_SPLIT_KEY));
+  return Number.isFinite(v) && v > 0 && v < 1 ? v : 0.5;
+}
+
+// 按保存的比例把左栏宽度写回去；窄屏交给 CSS 单列，清掉 inline 样式
+function altApplySplit() {
+  const grid = $("#alt-grid");
+  const handle = $("#alt-split");
+  if (!grid || !handle) return;
+  if (window.innerWidth < 1180) {
+    grid.style.gridTemplateColumns = "";
+    return;
+  }
+  const handleW = handle.offsetWidth || 14;
+  const total = grid.clientWidth - handleW;
+  if (total <= 0) return;
+  const min = Math.min(ALT_SPLIT_MIN, total / 2);
+  const left = Math.max(min, Math.min(altSplitRatio() * total, total - min));
+  grid.style.gridTemplateColumns = `${left.toFixed(1)}px ${handleW}px minmax(0, 1fr)`;
+}
+
+function altDragTo(clientX) {
+  const grid = $("#alt-grid");
+  const handle = $("#alt-split");
+  if (!grid || !handle) return;
+  const rect = grid.getBoundingClientRect();
+  const handleW = handle.offsetWidth || 14;
+  const total = rect.width - handleW;
+  if (total <= 0) return;
+  const min = Math.min(ALT_SPLIT_MIN, total / 2);
+  const left = Math.max(min, Math.min(clientX - rect.left, total - min));
+  grid.style.gridTemplateColumns = `${left.toFixed(1)}px ${handleW}px minmax(0, 1fr)`;
+  localStorage.setItem(ALT_SPLIT_KEY, (left / total).toFixed(4));
+}
+
+// 右上角当前时间（北京时间）：页面被切走时自动停表，回来重新挂上
+function altStartClock() {
+  const tick = () => {
+    const el = $("#alt-clock");
+    if (!el) {
+      if (S.altClockTimer) clearInterval(S.altClockTimer);
+      S.altClockTimer = null;
+      return;
+    }
+    el.textContent = bjDateTime(Date.now()).slice(11);
+  };
+  tick();
+  if (S.altClockTimer) clearInterval(S.altClockTimer);
+  S.altClockTimer = setInterval(tick, 1000);
+}
+
+function bindAltSplit() {
+  altApplySplit();
+  if (!S.altSplitResize) {
+    S.altSplitResize = true;
+    window.addEventListener("resize", altApplySplit);
+  }
+  const handle = $("#alt-split");
+  if (!handle) return;
+  let dragging = false;
+  const stop = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    delete handle.dataset.drag;
+    document.body.style.cursor = "";
+    document.body.style.userSelect = "";
+    try {
+      handle.releasePointerCapture(e.pointerId);
+    } catch (_) {
+      /* 指针已释放 */
+    }
+  };
+  handle.addEventListener("pointerdown", (e) => {
+    if (e.button) return;
+    dragging = true;
+    handle.dataset.drag = "1";
+    handle.setPointerCapture(e.pointerId);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+    e.preventDefault();
+  });
+  handle.addEventListener("pointermove", (e) => {
+    if (dragging) altDragTo(e.clientX);
+  });
+  handle.addEventListener("pointerup", stop);
+  handle.addEventListener("pointercancel", stop);
+  // 双击回到默认 1:1
+  handle.addEventListener("dblclick", () => {
+    localStorage.setItem(ALT_SPLIT_KEY, "0.5");
+    altApplySplit();
+  });
+  // 键盘也能调：聚焦分隔条后左右方向键各 32px
+  handle.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    const grid = $("#alt-grid");
+    if (!grid) return;
+    const rect = grid.getBoundingClientRect();
+    const handleW = handle.offsetWidth || 14;
+    const total = rect.width - handleW;
+    const min = Math.min(ALT_SPLIT_MIN, total / 2);
+    const cur = handle.previousElementSibling
+      ? handle.previousElementSibling.getBoundingClientRect().width
+      : total / 2;
+    const left = Math.max(min, Math.min(cur + (e.key === "ArrowRight" ? 32 : -32), total - min));
+    altDragTo(rect.left + left);
+    e.preventDefault();
+  });
+}
+
+function bindAltcoin() {
+  bindAltSplit();
+  // 明细弹窗：持仓卡片上的「明细」按钮打开，Esc / 点遮罩 / 关闭按钮都能退出
+  const posBox = $("#alt-pos");
+  if (posBox) {
+    posBox.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-detail]");
+      if (btn) openAltDetail(btn.dataset.detail);
+    });
+  }
+  const bookBox = $("#alt-book");
+  if (bookBox) {
+    bookBox.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-fill]");
+      if (btn) openAltFill(btn.dataset.fill);
+    });
+  }
+  const histBtn = $("#alt-history");
+  if (histBtn) histBtn.addEventListener("click", openAltHistory);
+  const resetBtn = $("#alt-reset");
+  if (resetBtn) {
+    resetBtn.addEventListener("click", async () => {
+      if (!window.confirm("确认把山寨异动模拟盘重置为 100 USDT？当前持仓会按标记价平掉。")) return;
+      const reason = window.prompt("填写重置原因（必填，会写进 RESET 流水）", "手动重置");
+      if (reason == null) return;
+      if (!reason.trim()) {
+        window.alert("重置原因不能为空");
+        return;
+      }
+      resetBtn.disabled = true;
+      try {
+        await api(`/api/altcoin/reset?cash=100&reason=${encodeURIComponent(reason.trim())}`, { method: "POST" });
+        S.altChartCache = {};
+        S.altChartData = {};
+        S.altChartPending = {};
+        S.altDetail = "";
+        await loadAltcoin(true);
+      } catch (exc) {
+        window.alert(`重置失败：${(exc && exc.message) || exc}`);
+      } finally {
+        resetBtn.disabled = false;
+      }
+    });
+  }
+  const ivSel = $("#alt-chart-iv");
+  if (ivSel) {
+    ivSel.value = S.altChartIv || "1m";
+    ivSel.addEventListener("change", () => {
+      S.altChartIv = ivSel.value || "1m";
+      localStorage.setItem("quanty.alt.interval", S.altChartIv);
+      S.altChartData = {};
+      S.altChartPending = {};
+      S.altChartCache = {};
+      S.altChartAt = 0;
+      renderAltcoin(S.altcoin);
+    });
+  }
+  altStartClock();
+  const chartSel = $("#alt-chart-every");
+  if (chartSel) {
+    chartSel.value = String(Math.max(1, Number(S.altChartEvery) || 3));
+    chartSel.addEventListener("change", () => {
+      S.altChartEvery = Math.max(1, Number(chartSel.value) || 3);
+      localStorage.setItem("quanty.alt.chart", String(S.altChartEvery));
+      S.altChartAt = 0;
+      S.altChartCache = {};
+      renderAltcoin(S.altcoin);
+    });
+  }
+  const dlg = $("#alt-detail");
+  if (dlg) {
+    const closeBtn = $("#alt-detail-close");
+    if (closeBtn) {
+      closeBtn.addEventListener("click", () => {
+        dlg.close();
+        S.altDetail = "";
+      });
+    }
+    dlg.addEventListener("close", () => {
+      S.altDetail = "";
+    });
+    dlg.addEventListener("click", (e) => {
+      if (e.target === dlg) {
+        dlg.close();
+        S.altDetail = "";
+      }
+    });
+  }
+
+  const btn = $("#alt-full");
+  const board = $(".alt-board");
+  if (!btn || !board) return;
+  const paint = (text) => {
+    const el = $("#alt-full-label");
+    if (el) el.textContent = text;
+  };
+  btn.addEventListener("click", async () => {
+    try {
+      if (document.fullscreenElement === board) await document.exitFullscreen();
+      else await board.requestFullscreen();
+    } catch (err) {
+      paint("全屏不可用");
+      btn.title = String(err && err.message ? err.message : err);
+    }
+  });
+  if (!S.altFsBound) {
+    S.altFsBound = true;
+    document.addEventListener("fullscreenchange", () => {
+      const b = $(".alt-board");
+      if (!b) return;
+      const el = $("#alt-full-label");
+      if (el) el.textContent = document.fullscreenElement === b ? "退出全屏" : "全屏";
+      renderAltcoin(S.altcoin);
+    });
+  }
+  paint(document.fullscreenElement === board ? "退出全屏" : "全屏");
+}
+
+async function loadAltcoin(silent = false) {
+  const el = $("#alt-universe");
+  if (el && !silent) el.innerHTML = '<div class="annot">读取候选池中…</div>';
+  try {
+    const data = await api("/api/altcoin");
+    S.altAt = Date.now();
+    renderAltcoin(data);
+    startAltHeartbeat();
+  } catch (err) {
+    if (!silent && el) el.innerHTML = emptyBox(`山寨异动读取失败：${esc(err.message)}${stamp("缺口")}`);
+  }
+}
+
+// 秒级心跳：更新「x 秒前」，并在 12 秒收不到推送时兜底轮询。
+// WS 主题对不上（后端旧进程）时，页面也不会僵在进入时的那一帧。
+function startAltHeartbeat() {
+  if (S.altPoll) return;
+  S.altPoll = setInterval(() => {
+    if (S.current !== "altcoin") return;
+    // WS 正常时不会走到这里；只有 30 秒没收到推送、且距上次兜底 ≥10 秒才拉一次，
+    // 避免把接口刷成每秒一次。
+    if (!S.altAt || Date.now() - S.altAt > 30000) {
+      if (!S.altPollAt || Date.now() - S.altPollAt >= 10000) {
+        S.altPollAt = Date.now();
+        loadAltcoin(true);
+      }
+      return;
+    }
+    paintAltDataBadge(S.altcoin);
+  }, 1000);
+}
+
+/* ---- 远程投放（#upload） ---- */
+
+function upBytes(n) {
+  if (n == null || !isFinite(n)) return "—";
+  const unit = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (n >= 1024 && i < unit.length - 1) {
+    n /= 1024;
+    i++;
+  }
+  return `${i ? n.toFixed(n >= 10 ? 0 : 1) : Math.round(n)} ${unit[i]}`;
+}
+
+function uploadLayout() {
+  return `
+  <section class="view">
+    <header class="view-head">
+      <div>
+        <h1>远程投放</h1>
+        <p class="view-sub">手机或公网浏览器里选图片 / 视频，流式写进本机目录；文件名加时间戳前缀，同名自动加序号，不覆盖旧文件。</p>
+      </div>
+      <div class="view-refs"><span class="ref mono">T-01</span><span class="annot" id="up-dir">读取目录…</span></div>
+    </header>
+    <div class="block">
+      <div class="block-head"><h2>拖入或选择文件</h2><span class="annot" id="up-cap">读取上限…</span></div>
+      <button type="button" class="dropzone" id="up-drop">
+        <svg class="dz-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+        <span class="dz-title">拖进来，或点一下选文件</span>
+        <span class="dz-hint">图片 / 视频，可多选 · 也可直接 <span class="mono">Ctrl+V</span> 粘贴截图</span>
+      </button>
+      <input type="file" id="up-picker" accept="image/*,video/*" multiple hidden>
+    </div>
+    <div class="block">
+      <div class="block-head"><h2>本次上传</h2><span class="annot">逐条落盘，失败就地记缺口</span></div>
+      <div id="up-queue"></div>
+    </div>
+    <div class="block">
+      <div class="block-head">
+        <h2>最近文件</h2>
+        <div class="block-tools"><span class="annot" id="up-count"></span><button type="button" class="btn btn-quiet" id="up-refresh">刷新</button></div>
+      </div>
+      <div id="up-recent"></div>
+    </div>
+  </section>`;
+}
+
+function renderUploadRecent(items) {
+  const box = $("#up-recent");
+  if (!box) return;
+  const list = items || [];
+  const count = $("#up-count");
+  if (count) count.textContent = list.length ? `${list.length} 个` : "";
+  if (!list.length) {
+    box.innerHTML = emptyBox(`还没有上传记录。投放的文件落进 <span class="mono">${esc((S.upload && S.upload.dir) || "")}</span>`);
+    return;
+  }
+  box.innerHTML = `<div class="up-grid">${list
+    .map((it) => {
+      const url = `/api/upload/media/${encodeURIComponent(it.name)}`;
+      const ext = (it.name.split(".").pop() || "").toUpperCase();
+      const shot =
+        it.kind === "video"
+          ? `<div class="up-shot"><div class="placeholder">视频</div><span class="kind">${esc(ext)}</span></div>`
+          : `<div class="up-shot"><img loading="lazy" alt="${esc(it.name)}" src="${url}"></div>`;
+      return `<div class="up-cell"><a href="${url}" target="_blank" rel="noopener" title="${esc(it.name)}">${shot}
+        <div class="cap"><span class="n">${esc(it.name)}</span><span>${upBytes(it.size)}</span></div></a></div>`;
+    })
+    .join("")}</div>`;
+}
+
+async function loadUpload() {
+  try {
+    const st = await api("/api/upload/state");
+    S.upload = st;
+    const cap = $("#up-cap");
+    if (cap) {
+      const free = st.free_gb == null ? "" : ` · 磁盘剩余 ${st.free_gb} GB`;
+      cap.textContent = `单文件上限 ${upBytes(st.max_mb * 1024 * 1024)}${free}`;
+    }
+    const dir = $("#up-dir");
+    if (dir) dir.textContent = st.dir;
+    const queue = $("#up-queue");
+    if (queue && !st.dir_exists) {
+      queue.innerHTML = emptyBox(`目标目录不存在：<span class="mono">${esc(st.dir)}</span>${stamp("缺口")}`);
+    }
+    renderUploadRecent(st.recent || []);
+  } catch (err) {
+    const queue = $("#up-queue");
+    if (queue) queue.innerHTML = emptyBox(`读取投放状态失败：${esc(err.message)}`);
+  }
+}
+
+function upRow(file) {
+  const row = document.createElement("div");
+  row.className = "up-row";
+  row.dataset.state = "uploading";
+  row.innerHTML = `<span class="up-name">${esc(file.name)}<span class="up-size">${upBytes(file.size)}</span></span>
+    <span class="up-track"><i></i></span>
+    <span class="up-state">等待</span>`;
+  const queue = $("#up-queue");
+  if (queue) {
+    queue.querySelectorAll(".empty").forEach((el) => el.remove());
+    queue.append(row);
+  }
+  return row;
+}
+
+function upFail(row, text) {
+  if (!row.isConnected) return;
+  row.dataset.state = "error";
+  const state = row.querySelector(".up-state");
+  if (state) state.textContent = "未落盘";
+  const err = document.createElement("p");
+  err.className = "up-err";
+  err.textContent = text;
+  row.append(err);
+}
+
+function uploadOne(file, row) {
+  return new Promise((resolve) => {
+    const bar = row.querySelector(".up-track i");
+    const state = row.querySelector(".up-state");
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", `/api/upload?name=${encodeURIComponent(file.name)}`);
+    xhr.upload.onprogress = (ev) => {
+      if (!ev.lengthComputable || !row.isConnected) return;
+      const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+      bar.style.width = `${pct}%`;
+      state.textContent = `${pct}%`;
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        if (row.isConnected) {
+          bar.style.width = "100%";
+          row.dataset.state = "done";
+          state.textContent = "已核对";
+        }
+        resolve(true);
+        return;
+      }
+      let detail = `HTTP ${xhr.status}`;
+      try {
+        detail = JSON.parse(xhr.responseText).detail || detail;
+      } catch (_) {
+        /* 非 JSON 响应就保留状态码 */
+      }
+      upFail(row, detail);
+      resolve(false);
+    };
+    xhr.onerror = () => {
+      upFail(row, "网络中断：文件可能过大或连接被关闭");
+      resolve(false);
+    };
+    xhr.send(file);
+  });
+}
+
+function clipName(file, index, total) {
+  const now = new Date();
+  const pad = (v) => String(v).padStart(2, "0");
+  const base = `粘贴_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const ext = (file.name.split(".").pop() || (String(file.type).indexOf("mp4") >= 0 ? "mp4" : "png")).toLowerCase();
+  return new File([file], `${base}${total > 1 ? `_${index + 1}` : ""}.${ext}`, { type: file.type });
+}
+
+async function handleUploadFiles(files) {
+  const list = [...(files || [])].filter((f) => f && f.name);
+  if (!list.length) return;
+  if (S.upBusy) return;
+  S.upBusy = true;
+  let ok = 0;
+  for (const file of list) {
+    if (await uploadOne(file, upRow(file))) ok++;
+  }
+  S.upBusy = false;
+  if (ok) await loadUpload();
+}
+
+function bindUpload() {
+  const drop = $("#up-drop");
+  const picker = $("#up-picker");
+  if (!drop || !picker) return;
+  drop.addEventListener("click", () => picker.click());
+  picker.addEventListener("change", () => {
+    handleUploadFiles(picker.files);
+    picker.value = "";
+  });
+
+  let depth = 0;
+  ["dragenter", "dragover"].forEach((type) => {
+    drop.addEventListener(type, (ev) => {
+      ev.preventDefault();
+      if (type === "dragenter") depth++;
+      drop.classList.add("is-hot");
+    });
+  });
+  drop.addEventListener("dragleave", (ev) => {
+    ev.preventDefault();
+    depth = Math.max(0, depth - 1);
+    if (!depth) drop.classList.remove("is-hot");
+  });
+  drop.addEventListener("drop", (ev) => {
+    ev.preventDefault();
+    depth = 0;
+    drop.classList.remove("is-hot");
+    handleUploadFiles(ev.dataTransfer ? ev.dataTransfer.files : null);
+  });
+
+  // window 级的拖放与粘贴只挂一次，切视图不重复绑
+  if (!S.upWindowBound) {
+    S.upWindowBound = true;
+    ["dragover", "drop"].forEach((type) => {
+      window.addEventListener(type, (ev) => {
+        if (S.current !== "upload") return;
+        if (ev.target instanceof Element && ev.target.closest("#up-drop")) return;
+        ev.preventDefault(); // 别让浏览器把文件当成导航目标
+      });
+    });
+    document.addEventListener("paste", (ev) => {
+      if (S.current !== "upload") return;
+      const items = [...((ev.clipboardData && ev.clipboardData.items) || [])];
+      const files = items.filter((it) => it.kind === "file").map((it) => it.getAsFile()).filter(Boolean);
+      if (!files.length) return;
+      handleUploadFiles(files.map((f, i) => clipName(f, i, files.length)));
+    });
+  }
+
+  const refresh = $("#up-refresh");
+  if (refresh) refresh.addEventListener("click", loadUpload);
+}
+
 const VIEWS = {
   board: { layout: boardLayout, bind: bindBoard, load: loadBoard },
   account: { layout: accountLayout, bind: null, load: loadOverviewView },
   market: { layout: marketLayout, bind: bindMarket, load: () => loadMarket(true) },
   paper: { layout: paperLayout, bind: bindPaper, load: loadPaper },
+  altcoin: { layout: altcoinLayout, bind: bindAltcoin, load: loadAltcoin },
   live: { layout: liveLayout, bind: bindLive, load: loadLive },
   train: { layout: trainLayout, bind: bindTrain, load: loadTrain },
   research: { layout: researchLayout, bind: null, load: loadResearchView },
+  upload: { layout: uploadLayout, bind: bindUpload, load: loadUpload },
 };
 
 function currentName() {
@@ -2521,6 +3793,10 @@ function setActiveNav(name) {
 
 async function route() {
   clearInterval(S.poll);
+  clearInterval(S.altPoll);
+  S.altPoll = null;
+  S.altDetail = "";
+  S.altDetailKind = "";
   const name = currentName();
   S.current = name;
   setActiveNav(name);
